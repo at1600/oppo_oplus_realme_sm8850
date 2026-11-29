@@ -549,6 +549,14 @@ jobs:
           echo "CONFIG_QTI_THERMAL_VENDOR_HOOK=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_QTI_DYNAMIC_HW_THERMAL_TRIP=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_QTI_THERMAL_LMH_STATS=y" >> ./common/arch/arm64/configs/gki_defconfig
+          cd kernel_workspace/common
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zdy_patch/qcom_canoe.dtsi.patch
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zdy_patch/qcom_canoe-thermal.dtsi.patch
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zdy_patch/qcom_canoe-v2.dtsi.patch
+          patch -p1 -F 3 < qcom_canoe.dtsi.patch || true
+          patch -p1 -F 3 < qcom_canoe-thermal.dtsi.patch || true
+          patch -p1 -F 3 < qcom_canoe-v2.dtsi.patch || true
+          
 
       - name: 启用ADIOS IO调度器
         if: inputs.adios_enable
