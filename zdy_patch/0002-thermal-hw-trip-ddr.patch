@@ -1,0 +1,27 @@
+--- a/qcom/canoe-thermal.dtsi
++++ b/qcom/canoe-thermal.dtsi
+@@ -285,13 +285,13 @@
+ 	qcom,dynamic-thermal-tripi@0 {
+ 		compatible = "qcom,thermal-hw-trip";
+ 		qcom,cpu-cluster-type = <0>;
+-		qcom,trip-temperature = <95000>;
++		qcom,trip-temperature = <90000>;
+ 	};
+ 
+ 	qcom,dynamic-thermal-tripi@1 {
+ 		compatible = "qcom,thermal-hw-trip";
+ 		qcom,cpu-cluster-type = <1>;
+-		qcom,trip-temperature = <95000>;
++		qcom,trip-temperature = <90000>;
+ 	};
+ 
+ 	qmi_tmd: qmi-tmd-devices {
+@@ -2093,7 +2093,7 @@
+ 			};
+ 
+ 			ddr_config0: ddr0-config {
+-				temperature = <100000>;
++				temperature = <90000>;
+ 				hysteresis = <5000>;
+ 				type = "passive";
+ 			};
