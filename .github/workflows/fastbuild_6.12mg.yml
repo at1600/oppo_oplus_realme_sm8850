@@ -549,12 +549,12 @@ jobs:
           echo "CONFIG_QTI_THERMAL_VENDOR_HOOK=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_QTI_DYNAMIC_HW_THERMAL_TRIP=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_QTI_THERMAL_LMH_STATS=y" >> ./common/arch/arm64/configs/gki_defconfig
-          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zdy_patch/qcom_canoe.dtsi.patch
-          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zdy_patch/qcom_canoe-thermal.dtsi.patch
-          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zdy_patch/qcom_canoe-v2.dtsi.patch
-          patch -p1 -F 3 < qcom_canoe.dtsi.patch || true
-          patch -p1 -F 3 < qcom_canoe-thermal.dtsi.patch || true
-          patch -p1 -F 3 < qcom_canoe-v2.dtsi.patch || true
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zdy_patch/0001-governor-walt.patch
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zdy_patch/0002-thermal-hw-trip-ddr.patch
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zdy_patch/0003-dcvs-lazy-ddr-ramp.patch
+          patch -p1 -F 3 < 0001-governor-walt.patch || true
+          patch -p1 -F 3 < 0002-thermal-hw-trip-ddr.patch || true
+          patch -p1 -F 3 < 0003-dcvs-lazy-ddr-ramp.patch || true
           
 
       - name: 启用ADIOS IO调度器
