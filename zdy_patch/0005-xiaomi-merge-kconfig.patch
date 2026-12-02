@@ -1,0 +1,16 @@
+# 只追加三个新模块的 Kconfig 入口，保留原有 dump_display/mi_stack/mi_ubt/printk_enhance/mi_trace/swinfo/hypsys_netlink。
+# 官方分支只 source 了 mi_qmi_trace；这里把 fault_report 与 mi_kernel_monitor 一并加上，否则 CONFIG 无法选择。
+# 应用：git apply -p1 < 0005-xiaomi-merge-kconfig.patch
+
+diff --git a/drivers/xiaomi/Kconfig b/drivers/xiaomi/Kconfig
+index 1111111..2222222 100644
+--- a/drivers/xiaomi/Kconfig
++++ b/drivers/xiaomi/Kconfig
+@@ -6,3 +6,7 @@
+ source "drivers/xiaomi/swinfo/Kconfig"
+ 
+ source "$(KCONFIG_EXT_PREFIX)drivers/xiaomi/hypsys_netlink/Kconfig"
++
++source "drivers/xiaomi/fault_report/Kconfig"
++source "drivers/xiaomi/mi_kernel_monitor/Kconfig"
++source "$(KCONFIG_EXT_PREFIX)drivers/xiaomi/mi_qmi_trace/Kconfig"
