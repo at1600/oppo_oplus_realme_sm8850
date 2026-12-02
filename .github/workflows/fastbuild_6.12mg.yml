@@ -570,9 +570,19 @@ jobs:
           patch -p1 -F 3 < 0003-mihw-add-dcvs-sched-entity-freq.patch || true
           patch -p1 -F 3 < 0005-mihw-merge-build-files.patch || true
           patch -p1 -F 3 < 0006-mihw-define-MIHW-symbol.patch || true
-          
-
-
+          #xiaomi部分补丁
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zzdy_patch/0002-xiaomi-add-mi-kernel-monitor.patch
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zzdy_patch/0003-xiaomi-add-mi-qmi-trace.patch
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zzdy_patch/0004-xiaomi-add-drivers-xiaomi-modules-bzl.patch
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zzdy_patch/0005-xiaomi-merge-kconfig.patch
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zzdy_patch/xiaomi-drivers-missing-all.patch
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zzdy_patch/0001-xiaomi-add-fault-report.patch
+          patch -p1 -F 3 < 0002-xiaomi-add-mi-kernel-monitor.patch || true
+          patch -p1 -F 3 < 0003-xiaomi-add-mi-qmi-trace.patch || true
+          patch -p1 -F 3 < 0004-xiaomi-add-drivers-xiaomi-modules-bzl.patch || true
+          patch -p1 -F 3 < 0005-xiaomi-merge-kconfig.patch || true
+          patch -p1 -F 3 < xiaomi-drivers-missing-all.patch || true
+          patch -p1 -F 3 < 0001-xiaomi-add-fault-report.patch || true
           
 
       - name: 启用ADIOS IO调度器
