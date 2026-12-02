@@ -1,0 +1,52 @@
+# 增量合并构建文件：保留 unionpower/powersave/input/migt/perfmgr 与 dcvs_main.c，
+# 只追加新对象。注意新增的 MI_SCHED_ENTITY_FREQ 依赖 QCOM_DCVS（本仓库还没有），
+# 因此默认不会编，也不会影响现有 dcvs_main.c 的构建。
+# 应用：git apply -p1 < 0005-mihw-merge-build-files.patch
+
+diff --git a/drivers/mihw/Kconfig b/drivers/mihw/Kconfig
+index 1111111..2222222 100644
+--- a/drivers/mihw/Kconfig
++++ b/drivers/mihw/Kconfig
+@@ -32,5 +32,28 @@
+ 
+ source "drivers/mihw/migt/Kconfig"
+ 
++config MI_SCHED_ENTITY_FREQ
++	tristate "sched entity based dcvs freq voting"
++	depends on MIHW
++	depends on QCOM_DCVS
++	default n
++	help
++	  Vote CPU/DDR freq by sched entity runqueue occupancy.
+ 
++config MI_SOC
++	tristate "mi soc frame load monitor"
++	depends on MIHW
++	help
++	  The case is used to monitor soc frame load
+ 
++config MQOS_PERF_ACTUATOR
++        tristate "perf actuator interface"
++	default n
++        help
++	  perf actuator
++
++config MQOS_WALT
++	bool "xiaomi qos"
++	default n
++	help
++	  xiaomi QOS
+diff --git a/drivers/mihw/dcvs_arbi/Makefile b/drivers/mihw/dcvs_arbi/Makefile
+index 1111111..2222222 100644
+--- a/drivers/mihw/dcvs_arbi/Makefile
++++ b/drivers/mihw/dcvs_arbi/Makefile
+@@ -2,3 +2,9 @@
+ # MIUI ADD: DCVS ARBI
+ obj-$(CONFIG_MI_DCVS_ARBI)	        += dcvs_main.o
+ # END
++
++# MI DCVS ARBI: scheduler entity based freq voting
++sched_entity_freq-$(CONFIG_MI_SCHED_ENTITY_FREQ)	+= sched_entity_freq_core.o
++sched_entity_freq-$(CONFIG_MI_SCHED_ENTITY_FREQ)	+= sched_entity_freq_sysfs.o
++obj-$(CONFIG_MI_SCHED_ENTITY_FREQ)		+= sched_entity_freq.o
++# END DCVS ARBI

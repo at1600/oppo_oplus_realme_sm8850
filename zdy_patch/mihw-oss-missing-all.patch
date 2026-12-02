@@ -1,0 +1,4213 @@
+From: MiCode/Xiaomi_Kernel_OpenSource (songyuan-w-oss) drivers/mihw
+Subject: [PATCH] mihw: add missing upstream files
+
+官方原文，未做改写。内核根目录执行 git apply -p1 < 本文件（或 patch -p1）。
+
+diff --git a/drivers/mihw/mist/OWNERS b/drivers/mihw/mist/OWNERS
+new file mode 100644
+--- /dev/null
++++ b/drivers/mihw/mist/OWNERS
+@@ -0,0 +1,2 @@
++suzhidao@xiaomi.com
++shanghaoqiang@xiaomi.com
+diff --git a/drivers/mihw/mist/mist_dflt.c b/drivers/mihw/mist/mist_dflt.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/mihw/mist/mist_dflt.c
+@@ -0,0 +1,1683 @@
++// MIUI ADD: Performance_TurboSched
++/*
++ * Copyright (c) Xiaomi Technologies Co., Ltd. 2019. All rights reserved.
++ *
++ * File name: mist_dflt.c
++ * Descrviption: ddr frame load tracker
++ * Author: guchao1@xiaomi.com
++ * Version: 1.0
++ * Date:  2023/03/01
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ */
++
++#define pr_fmt(fmt) "mist-dflt: " fmt
++#include "mist_dflt.h"
++#include <trace/hooks/sched.h>
++#include <linux/platform_device.h>
++#include <linux/module.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/slab.h>
++#include <linux/mi_soc.h>
++#include <linux/fs.h>
++#include <linux/cpufreq.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/pkg_stat.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/cpumask.h>
++#include <linux/topology.h>
++
++#define MEMLAT_FP_NAME "memlat_fp"
++#define DFLT_FP_NAME "dflt_fp"
++#define MIST_VERSION "3.5.0"
++#define MAX_SPM_WINDOW_SIZE 20U
++#define MAX_SPM_FREQ_MAP 2
++#define MISS_DELTA_PCT_THRES 30U
++#define SPM_FREQ_THRES 2000U
++#define L2MISS_RATIO_THRES 150U
++#define SPM_CPU_FREQ_IGN 200U
++#define MIN_SPM_THRES 1U
++#define MAX_SPM_THRES 1000U
++#define SMP_CPU_MASK 0xFF
++#define DFLT_BW_HW_TYPES 2
++#define FRAME_STATS_RECORD 101
++#define EXC_UTIL_F_DIVISOR 3
++#define NUM_COLS 2
++#define COREDEV_TBL_PROP	"qcom,cpufreq-memfreq-tbl"
++#define MAX_CPU_NUM    8
++
++struct mist_frame_stats {
++	u64 real_freq[MAX_CLUSTER];
++	u64 freq[MAX_CLUSTER];
++	u32 ddr_freq;
++	u64 q2q_time;
++	u64 ipc[8];
++	u64 miss[8];
++	u64 instruction[8];
++	u32 stall_ratio[8];
++};
++u32 cur_ddr_clk;
++
++struct dflt_event_data {
++	u32 event_id;
++	u32 amu_id;
++	u32 cid;
++	unsigned long cpus;
++};
++struct cpufreq_memfreq_map {
++	unsigned int cpufreq_mhz;
++	unsigned int memfreq_khz;
++};
++
++u32 cur_ddr_clk;
++static u32 last_vote_freq[NUM_DFLT_HW_TYPES] = {0, 0, 0};
++static u32 cur_vote_freq[NUM_DFLT_HW_TYPES] = {0, 0, 0};
++static u64 mc_cc;
++static struct cpufreq_memfreq_map *mist_map[NUM_DFLT_HW_TYPES][NUM_CLUSTER_FREQ_MAPS];
++static	cpumask_t mist_cpus[NUM_DFLT_HW_TYPES][NUM_DFLT_HW_TYPES];
++
++/*structure used to save sampling data of memory latency*/
++struct dflt_latency_cpu_stats {
++	u64 prev_ctrs[NUM_DFLT_EVS];
++	u64 curr_ctrs[NUM_DFLT_EVS];
++	u64 delta_ctrs[NUM_DFLT_EVS];
++
++	struct qcom_pmu_data raw_ctrs; //raw pmu data from qcom_pmu_lib
++	bool idle_sample;
++	ktime_t sample_ts;
++	ktime_t last_sample_ts;
++	spinlock_t ctrs_lock;
++	u32 freq_mhz;
++	u32 spm[NUM_DFLT_HW_TYPES]; //spm(stall per cache miss), used for identify memory latency scenarios
++	u64 ll_miss;
++	u32 ips;
++	bool dflt_latency_sample_start; //flag used to determine whether current core needs to be sampled
++};
++
++/* spm algorithm related fields */
++u32 spm_window_size;
++u32 sampled_max_spm[MAX_SPM_WINDOW_SIZE];
++u32 sampled_max_cpu_freq[MAX_SPM_WINDOW_SIZE];
++u32 sampled_spm_idx;
++u32 spm_vote_inc_steps;
++u64 prev_max_miss;
++u32 disable_spm_value;
++u32 spm_max_freq;
++
++struct cpu_list {
++	u32 length;
++	u32 cpus[8];
++	u32 spm_thresh;
++	u32 ips_thresh;
++};
++struct cpu_list cpu_list_map[MAX_CLUSTER];
++
++struct cpufreq_memfreq_map spm_freq_map[MAX_SPM_FREQ_MAP];
++
++static struct mist_frame_stats frame_stats_record[FRAME_STATS_RECORD];
++static struct proc_dir_entry *frame_load_dir;
++static struct proc_dir_entry *history_load_entry;
++static int cur_record;
++static int cluster[8] = {0, 0, 0, 0, 0, 0, 1, 1};
++
++u32 mist_next_freq[] = { [0 ... MAX_CLUSTER-1] = 0};
++
++u32 dflt_ev_ids[NUM_DFLT_EVS];
++struct dflt_event_data dflt_ev_data[NUM_DFLT_EVS];
++static DEFINE_PER_CPU(struct dflt_latency_cpu_stats *, sampling_stats);
++static int dflt_latency_cur_vote_counter = 0;
++static int dflt_bwmon_enable = 0;
++
++static u64 frame_index = 0;
++
++static atomic_t dflt_latency_enable = ATOMIC_INIT(0);
++static int dflt_latency_enable_from_user = 0;
++
++static spinlock_t dflt_commit_lock;
++struct hrtimer *dflt_lat_vote_timer;
++
++static int dflt_ftrace_debug = 0;
++module_param(dflt_ftrace_debug, uint, 0644);
++
++static int dflt_debug = 0;
++module_param(dflt_debug, uint, 0644);
++
++static int need_boost_in_frame = 0;
++module_param(need_boost_in_frame, uint, 0644);
++
++static unsigned int dflt_fpercent_other = 2;
++module_param(dflt_fpercent_other, uint, 0644);
++
++static uint max_ddr_ib = 4224000U;
++module_param(max_ddr_ib, uint, 0644);
++
++static uint spm_thres = 200U;
++module_param(spm_thres, uint, 0644);
++
++static uint dflt_ddr_ib_scale = 100U;
++module_param(dflt_ddr_ib_scale, uint, 0644);
++
++static int dflt_ddr_boost = 0;
++module_param(dflt_ddr_boost, uint, 0644);
++
++static ulong dflt_cpu_mask_debug = 0;
++module_param(dflt_cpu_mask_debug, ulong, 0644);
++
++static uint dflt_spm_low_threshold = 0;
++module_param(dflt_spm_low_threshold, uint, 0644);
++
++static uint dflt_ddr_ib_scale_low = 100u;
++module_param(dflt_ddr_ib_scale_low, uint, 0644);
++
++static uint dflt_ddr_ib_scale_high = 100u;
++module_param(dflt_ddr_ib_scale_high, uint, 0644);
++
++static uint dflt_spm_high_threshold = 10000;
++module_param(dflt_spm_high_threshold, uint, 0644);
++
++static int dflt_memlat_vote_type = 0;
++module_param(dflt_memlat_vote_type, uint, 0644);
++
++static int mist_memlat_vote_enable = 0;
++module_param(mist_memlat_vote_enable, uint, 0644);
++
++unsigned int dflt_stallratio_thresh[4] = {0, 0, 0, 0};
++module_param_array(dflt_stallratio_thresh, uint, NULL, 0644);
++
++unsigned int dflt_spm_thresh[4] = {150, 150, 150, 150};
++module_param_array(dflt_spm_thresh, uint, NULL, 0644);
++
++unsigned int dflt_ips_thresh[4] = {0, 0, 0, 0};
++module_param_array(dflt_ips_thresh, uint, NULL, 0644);
++
++static char *mist_version = MIST_VERSION;
++module_param(mist_version, charp, 0444);
++
++static uint be_procent = 100;
++module_param(be_procent, uint, 0644);
++
++static atomic_t mist_soc_api_enable = ATOMIC_INIT(0);
++
++static uint mist_soc_min_stall = 200;
++module_param(mist_soc_min_stall, uint, 0644);
++
++static uint mist_set_uid = 0;
++module_param(mist_set_uid, uint, 0644);
++
++unsigned int mist_soc_freq_thresh[4] = {1440000, 1958400, 1843200, 2342400};
++module_param_array(mist_soc_freq_thresh, uint, NULL, 0644);
++
++static int dflt_bwmon_counter_enable = 0;
++static uint dflt_bwmon_counter = 0;
++
++bool inited;
++u32 last_dflt_ib, cur_dflt_ib[DFLT_BW_HW_TYPES], last_ddr_freq, last_ddr_latency_ib;
++bool dflt_bwmon_sample_start[DFLT_BW_HW_TYPES], dflt_latency_vote_start, dflt_memlat_sample_start;
++static bool mist_memlat_vote_start = false;
++
++static u32 ddr_freq_map[7] ={ 547000,
++							  768000,
++							  1555000,
++							  2092000,
++							  3187000,
++							  3686000,
++							  4224000
++							};
++
++struct hrtimer dflt_timer, dflt_vote_timer, memlat_vote_timer;
++mi_dflt_bw_update_cb dflt_bw_update_cb = NULL;
++mi_dflt_lat_update_cb dflt_lat_update_cb = NULL;
++mi_dflt_lat_cal_cb dflt_lat_cal_cb = NULL;
++
++static atomic_t mem_sample_counter = ATOMIC_INIT(0);
++static int mist_commit_mask = 0;
++static int mist_cluster_mask = 0;
++ktime_t frame_start_time  = 0;
++ktime_t last_frame_start_time  = 0;
++//extern u32 get_cur_DDR_freq(void);
++
++static struct workqueue_struct *dflt_wq;
++static struct work_struct fast_vote_work;
++
++extern int clk_debug_mc_cc_get(void *data, u64 *val);
++extern int mist_gflt_init(void);
++
++static int get_cluster_max_id(void)
++{
++	int cpu,max_cluster_id = 0;
++	for_each_possible_cpu(cpu) {
++		if (cpu_topology[cpu].cluster_id > max_cluster_id ) {
++			max_cluster_id = cpu_topology[cpu].cluster_id;
++		}
++	}
++	return max_cluster_id + 1 ;
++}
++
++static int set_dflt_bm_counter_enable(const char *buf,
++				      const struct kernel_param *kp)
++{
++	unsigned int val = 0;
++	if (sscanf(buf, "%u\n", &val) != 1) {
++		return -EINVAL;
++	}
++
++	if (val) {
++		dflt_bwmon_counter = 0;
++	}
++
++	dflt_bwmon_counter_enable = val;
++	return 0;
++}
++
++static int get_dflt_bm_counter_enable(char *buf, const struct kernel_param *kp)
++{
++	return snprintf(buf, PAGE_SIZE, "%d:%u \n", dflt_bwmon_counter_enable,
++			dflt_bwmon_counter);
++}
++
++static const struct kernel_param_ops param_ops_dflt_bm_counter_enable = {
++	.set = set_dflt_bm_counter_enable,
++	.get = get_dflt_bm_counter_enable,
++};
++module_param_cb(dflt_bm_counter_enable, &param_ops_dflt_bm_counter_enable, NULL,
++		0644);
++
++static int set_dflt_bwmon_enable(const char *buf, const struct kernel_param *kp)
++{
++	unsigned int val = 0;
++	if (sscanf(buf, "%u\n", &val) != 1) {
++		return -EINVAL;
++	}
++	dflt_bwmon_enable = val;
++	return 0;
++}
++
++static int get_dflt_bwmon_enable(char *buf, const struct kernel_param *kp)
++{
++	return snprintf(buf, PAGE_SIZE, "%d \n", dflt_bwmon_enable);
++}
++
++static const struct kernel_param_ops param_ops_dflt_bwmon = {
++	.set = set_dflt_bwmon_enable,
++	.get = get_dflt_bwmon_enable,
++};
++module_param_cb(dflt_bw_enable, &param_ops_dflt_bwmon, NULL, 0644);
++
++static int set_dflt_latency_enable(const char *buf,
++				   const struct kernel_param *kp)
++{
++	unsigned int val = 0;
++	if (sscanf(buf, "%u\n", &val) != 1) {
++		return -EINVAL;
++	}
++	dflt_latency_enable_from_user = val;
++	if(val == 0) {
++		frame_index = 0;
++	}
++	return 0;
++}
++
++int mist_ddr_vote_enable(void)
++{
++	return mist_memlat_vote_enable;
++}
++EXPORT_SYMBOL_GPL(mist_ddr_vote_enable);
++
++static int get_dflt_latency_enable(char *buf, const struct kernel_param *kp)
++{
++	return snprintf(buf, PAGE_SIZE, "%d \n", dflt_latency_enable_from_user);
++}
++
++static const struct kernel_param_ops param_ops_dflt_latency = {
++	.set = set_dflt_latency_enable,
++	.get = get_dflt_latency_enable,
++};
++module_param_cb(dflt_lat_enable, &param_ops_dflt_latency, NULL, 0644);
++
++static int set_soc_api_enable(const char *buf,
++				   const struct kernel_param *kp)
++{
++	unsigned int val = 0;
++	if (kstrtouint(buf, 0, &val) != 0) {
++        return -EINVAL;
++    }
++    atomic_set(&mist_soc_api_enable, val);
++    return 0;
++}
++static int get_soc_api_enable(char *buf, const struct kernel_param *kp)
++{
++	return snprintf(buf, PAGE_SIZE, "%d \n", (int)atomic_read(&mist_soc_api_enable));
++}
++
++static const struct kernel_param_ops param_soc_api_enable = {
++	.set = set_soc_api_enable,
++	.get = get_soc_api_enable,
++};
++module_param_cb(mist_soc_api_enable, &param_soc_api_enable, &mist_soc_api_enable , 0644);
++
++u32 cpufreq_to_memfreq(int cid, u32 next_freq, int hw_type)
++{
++	struct cpufreq_memfreq_map *map=NULL;
++	u32 mem_khz = 0;
++	int cpu, index;
++	int cpus_id =0;
++	int j;
++	struct dflt_latency_cpu_stats *stats;
++
++	for_each_possible_cpu(cpu) {
++		if (cpu_topology[cpu].cluster_id == cid) {
++			int found = 0;
++			for ( j=0 ;j < NUM_CLUSTER_FREQ_MAPS ; j++ ){
++				if (!mist_map[hw_type][j] )
++					continue;
++				if (cpumask_test_cpu(cpu, &mist_cpus[hw_type][j])) {
++					cpus_id = j ;
++					found = 1 ;
++					break;
++				}
++			}
++			if (found)
++				break;
++		}
++	}
++	if (!mist_map[hw_type][cpus_id])
++		goto out;
++	if (unlikely(dflt_debug))
++		pr_err(" %s cid: %d, cpus_id: %d ,mist_cpus[%d][%d] :%0lx \n", __func__, cid, cpus_id,hw_type,j,mist_cpus[hw_type][j].bits[0]);
++
++	map = mist_map[hw_type][cpus_id];
++	while (map->cpufreq_mhz && map->cpufreq_mhz < next_freq) {
++
++		if (unlikely(dflt_debug))
++			pr_err(" %s map cpufreq_mhz :%d, memfreq_khz: %d!\n", __func__, map->cpufreq_mhz, map->memfreq_khz);
++
++		map++;
++	}
++
++	for (index = 0; index < cpu_list_map[cid].length; index++) {
++		cpu = cpu_list_map[cid].cpus[index];
++		stats = per_cpu(sampling_stats, cpu);
++		if (!map->cpufreq_mhz) {
++			break;
++		}
++		if (unlikely(dflt_debug))
++			pr_err(" %s cur_spm :%d!, ips: %d \n", __func__,stats->spm[0],  stats->ips);
++
++		if (stats->spm[0] > dflt_spm_thresh[cid]) {
++			if (unlikely(dflt_debug))
++				pr_err(" %s cur spm :%d!\n", __func__,stats->spm[0]);
++
++			map++;
++			break;
++		}
++
++		if (stats->ips < dflt_ips_thresh[cid]) {
++			if (unlikely(dflt_debug))
++				pr_err(" %s cur ips:%d!\n", __func__, stats->ips);
++
++			map++;
++			break;
++		}
++	}
++
++	if (!map->cpufreq_mhz)
++		map--;
++
++	mem_khz = map->memfreq_khz;
++
++	if (unlikely(dflt_debug))
++		pr_err(" %s next freq %d ,cpufreq_mhz %d mem_khz:%d!\n", __func__,next_freq, map->cpufreq_mhz, mem_khz);
++
++	out:
++	return mem_khz;
++}
++
++static void commit_fast_vote(struct work_struct *work)
++{
++	struct dcvs_freq voted_freqs[2], new_freq;
++	u32 commit_mask = 0;
++	unsigned long flags;
++	int ret, hw_type;
++
++	local_irq_save(flags);
++	spin_lock_nested(&dflt_commit_lock, SINGLE_DEPTH_NESTING);
++	for(hw_type = 0; hw_type < 2; hw_type ++) {
++		if(cur_vote_freq[hw_type]) {
++			commit_mask |= BIT(hw_type);
++			voted_freqs[hw_type].hw_type = hw_type;
++			voted_freqs[hw_type].ib = cur_vote_freq[hw_type];
++			voted_freqs[hw_type].ab = 0;
++
++		if (unlikely(dflt_debug))
++			pr_info("%s enter hw_type: %d, cur_vote_freq:%u, commit_mask %d", __FUNCTION__, hw_type, cur_vote_freq[hw_type], commit_mask);
++
++			if (unlikely(dflt_ftrace_debug))
++				trace_printk("frame_id = %llu, hw_type: %d, cur_vote_freq = %u \n",frame_index ,hw_type, cur_vote_freq[hw_type]);
++		}
++	}
++
++	ret = qcom_dcvs_update_votes(MEMLAT_FP_NAME, voted_freqs, commit_mask,
++			DCVS_FAST_PATH);
++	if (ret < 0) {
++		spin_unlock(&dflt_commit_lock);
++		local_irq_restore(flags);
++		return;
++	}
++
++	if (unlikely(dflt_debug))
++		pr_info("%s qcom_dcvs_update_votes ret %d", __FUNCTION__, ret);
++
++	if (ret == 0) {
++		for(hw_type = 0; hw_type < 2; hw_type ++) {
++			if (!(commit_mask & BIT(hw_type)))
++				continue;
++			last_vote_freq[hw_type] = cur_vote_freq[hw_type];
++		}
++	}
++	spin_unlock(&dflt_commit_lock);
++	local_irq_restore(flags);
++	if(cur_vote_freq[DFLT_L3]) {
++		new_freq.ib = cur_vote_freq[DFLT_L3];
++		new_freq.ab = 0;
++		new_freq.hw_type = 2;
++		ret = qcom_dcvs_update_votes("soc:qcom,memlat:l3", &new_freq, 1, DCVS_SLOW_PATH);
++		if (ret < 0) {
++			pr_err("%s qcom dcvs  l3 vote err: %d\n",__FUNCTION__, ret);
++		} else {
++			last_vote_freq[DFLT_L3] = cur_vote_freq[DFLT_L3];
++			if (unlikely(dflt_ftrace_debug))
++				trace_printk("frame_id = %llu, hw_type: %d, cur_vote_freq = %u \n",frame_index ,DFLT_L3, cur_vote_freq[DFLT_L3]);
++		}
++	}
++}
++
++int mi_dflt_get_latency_enable(void)
++{
++	return atomic_read(&dflt_latency_enable);
++}
++EXPORT_SYMBOL_GPL(mi_dflt_get_latency_enable);
++
++int mist_update_ddr_freq(int cid,int target_freq)
++{
++	int ret = 0;
++	int i, cpu;
++	u32 min_stall = mist_soc_min_stall;
++	struct mist_frame_stats *frame_record;
++	void *data = NULL;
++
++	if(!mi_dflt_get_latency_enable()) {
++		return ret;
++	}
++
++	if(!mist_memlat_vote_start) {
++		return ret;
++	}
++
++	mist_next_freq[cid] = target_freq;
++	mist_commit_mask |= BIT(cid);
++	frame_record = &frame_stats_record[cur_record];
++	if(min_stall < 1024 && min_stall > 0) {
++		for(i = 0; i < cpu_list_map[cid].length; i++) {
++			cpu = cpu_list_map[cid].cpus[i];
++			min_stall = MIN(frame_record->stall_ratio[cpu], min_stall);
++		}
++	}
++	ret = target_freq*(1024 - min_stall)/1024;
++
++	if (unlikely(dflt_debug))
++		pr_info("%s enter cid: %d, target_freq:%d, frame_index %llu, new freq:%d, min_stall = %u, mist_commit_mask = %d mist_cluster_mask=%d \n",
++				__FUNCTION__, cid, target_freq ,frame_index, ret, min_stall, mist_commit_mask,mist_cluster_mask);
++
++	if(ret) {
++		mist_next_freq[cid] = ret;
++	}
++	//start vote timer
++	if( (mist_commit_mask ^ mist_cluster_mask) == 0 ) {
++		mist_commit_mask = 0;
++		mist_memlat_vote_start = false;
++		if (unlikely(dflt_ftrace_debug)) {
++			clk_debug_mc_cc_get(data, &mc_cc);
++			trace_printk("frame_index = %llu, l_freq = %d, m_freq = %d, m2_freq = %d, b_freq = %d, ddr_freq = %llu \n",
++									frame_index,
++									mist_next_freq[0],
++									mist_next_freq[1],
++									mist_next_freq[2],
++									mist_next_freq[3],
++									mc_cc
++									);
++		}
++
++		if (unlikely(dflt_debug))
++			pr_info("%s ,frame_index = %llu, l_freq = %d, m_freq = %d, m2_freq = %d, b_freq = %d \n",
++									__FUNCTION__,
++									frame_index,
++									mist_next_freq[0],
++									mist_next_freq[1],
++									mist_next_freq[2],
++									mist_next_freq[3]
++									);
++
++		if (!mist_ddr_vote_enable()) {
++			if (hrtimer_active(&dflt_vote_timer))
++				return ret;
++			hrtimer_start(&dflt_vote_timer, ms_to_ktime(1), HRTIMER_MODE_REL);
++		}
++
++	}
++
++	// if (unlikely(dflt_ftrace_debug)) {
++	// 	trace_printk("frame_index = %llu, l_freq = %d, m_freq = %d, m2_freq = %d, b_freq = %d \n",
++	// 							frame_index,
++	// 							mist_next_freq[0],
++	// 							mist_next_freq[1],
++	// 							mist_next_freq[2],
++	// 							mist_next_freq[3]
++	// 							);
++	// }
++
++
++	// //start vote timer
++	// if(!mist_ddr_vote_enable) {
++	// 	if (hrtimer_active(&dflt_vote_timer))
++	// 		hrtimer_cancel(&dflt_vote_timer);
++
++	// 	hrtimer_start(&dflt_vote_timer, ms_to_ktime(1), HRTIMER_MODE_REL);
++	// }
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(mist_update_ddr_freq);
++
++bool mi_dflt_get_latency_sample_start(void)
++{
++	return dflt_memlat_sample_start;
++}
++EXPORT_SYMBOL_GPL(mi_dflt_get_latency_sample_start);
++
++void mi_dflt_set_latency_sample_start(bool new_dflt_latency_sample_start)
++{
++	dflt_memlat_sample_start = new_dflt_latency_sample_start;
++	if (!new_dflt_latency_sample_start) {
++		dflt_latency_cur_vote_counter++;
++
++		if (unlikely(dflt_debug))
++			pr_info("%s dflt_latency_cur_vote_counter: %d",
++				__FUNCTION__, dflt_latency_cur_vote_counter);
++	}
++}
++EXPORT_SYMBOL_GPL(mi_dflt_set_latency_sample_start);
++
++bool mi_dflt_get_latency_vote_start(void)
++{
++	return dflt_latency_vote_start;
++}
++EXPORT_SYMBOL_GPL(mi_dflt_get_latency_vote_start);
++
++void mi_dflt_set_latency_vote_start(bool new_dflt_latency_vote_start)
++{
++	if (unlikely(dflt_debug)) {
++		if (!new_dflt_latency_vote_start) {
++			pr_info("%s enter", __FUNCTION__);
++		}
++	}
++
++	if ((dflt_latency_cur_vote_counter > 1) &&
++		(new_dflt_latency_vote_start)) {
++		//pr_info ("%s invalid mi_dflt_set_latency_vote_start", __FUNCTION__);
++		return;
++	}
++
++	dflt_latency_vote_start = new_dflt_latency_vote_start;
++}
++EXPORT_SYMBOL_GPL(mi_dflt_set_latency_vote_start);
++
++int mi_dflt_get_latency_enable_from_user(void)
++{
++	return dflt_latency_enable_from_user;
++}
++EXPORT_SYMBOL_GPL(mi_dflt_get_latency_enable_from_user);
++
++void mi_dflt_set_latency_enable(int new_dflt_latency_enable)
++{
++    atomic_set(&dflt_latency_enable, new_dflt_latency_enable);
++}
++EXPORT_SYMBOL_GPL(mi_dflt_set_latency_enable);
++
++//get module working status
++int mi_dflt_get_bwmon_enable(void)
++{
++	return dflt_bwmon_enable;
++}
++EXPORT_SYMBOL_GPL(mi_dflt_get_bwmon_enable);
++
++void mi_dflt_set_bwmon_enable(int new_dflt_bwmon_enable)
++{
++	dflt_bwmon_enable = new_dflt_bwmon_enable;
++}
++EXPORT_SYMBOL_GPL(mi_dflt_set_bwmon_enable);
++
++//get frame start
++bool mi_dflt_get_bwmon_sample_start(int hw_type)
++{
++	if (unlikely(hw_type >= DFLT_BW_HW_TYPES))
++		return false;
++
++	if (unlikely(hw_type < 0))
++		return false;
++
++	return dflt_bwmon_sample_start[hw_type];
++}
++EXPORT_SYMBOL_GPL(mi_dflt_get_bwmon_sample_start);
++
++void mi_dflt_set_bwmon_sample_start(int hw_type,
++				    bool new_dflt_bwmon_sample_start)
++{
++	if (unlikely(hw_type >= DFLT_BW_HW_TYPES))
++		return;
++
++	if (unlikely(hw_type < 0))
++		return;
++
++	if (unlikely(dflt_debug))
++		pr_info("%s enter new_dflt_bwmon_sample_start: %d, cur:%d",
++			__FUNCTION__, new_dflt_bwmon_sample_start,
++			dflt_bwmon_sample_start[hw_type]);
++
++	if (unlikely(dflt_bwmon_counter_enable)) {
++		if (hw_type == DFLT_DDR)
++			dflt_bwmon_counter++;
++	}
++
++	dflt_bwmon_sample_start[hw_type] = new_dflt_bwmon_sample_start;
++}
++EXPORT_SYMBOL_GPL(mi_dflt_set_bwmon_sample_start);
++
++u32* mi_dflt_get_ddr_frame_load(void)
++{
++	return &cur_dflt_ib[0];
++}
++EXPORT_SYMBOL_GPL(mi_dflt_get_ddr_frame_load);
++
++
++int mist_perf_api_enable(void)
++{
++	return atomic_read(&mist_soc_api_enable);
++}
++EXPORT_SYMBOL_GPL(mist_perf_api_enable);
++
++
++
++
++
++static unsigned int map_coeff_freq(unsigned int cpu, unsigned long max_freq, unsigned long util, unsigned long max )
++{
++	unsigned long target_freq = 0;
++	u64 min_stall = mist_soc_min_stall;
++	int i;
++	struct mist_frame_stats *frame_record;
++	int cid = cluster[cpu];
++
++	frame_record = &frame_stats_record[cur_record];
++
++	for(i = 0; i < cpu_list_map[cid].length; i++) {
++		cpu = cpu_list_map[cid].cpus[i];
++		min_stall = MIN(frame_record->stall_ratio[cpu], min_stall);
++	}
++
++	if(min_stall < 1024 && min_stall >= 0) {
++		target_freq = mult_frac(max_freq * util, (1024 - min_stall), 1024 * max);
++		target_freq = dflt_fpercent_other ?
++			(target_freq + (target_freq >> dflt_fpercent_other)) : target_freq;
++	}
++	if (unlikely(dflt_debug))
++		pr_info("%s [%u]: target_freq[%lu], util = %lu, max = %lu, min_stall %llu", __func__, cpu, target_freq, util, max, min_stall);
++
++	if (target_freq && (target_freq < max_freq)) {
++		return target_freq;
++	} else{
++		return max_freq;
++	}
++}
++
++void mist_set_next_freq_hook(unsigned long util, unsigned long freq, unsigned long max,
++	unsigned long *next_freq, struct cpufreq_policy *policy, bool *need_freq_update)
++{
++	unsigned long old_freq;
++	unsigned int cpu = policy->cpu;
++	int cid = cluster[cpu];
++
++	unsigned int exc_util = max >> EXC_UTIL_F_DIVISOR;
++
++	old_freq = *next_freq;
++
++	if (old_freq <= mist_soc_freq_thresh[cid])
++	{
++		return;
++	}
++
++
++	if(util > exc_util) {
++		*next_freq = map_coeff_freq(cpu, policy->cpuinfo.max_freq, util, max);
++		if(*next_freq) {
++			*next_freq = MIN(old_freq, *next_freq);
++			if (unlikely(dflt_debug))
++				pr_info("%s [%u]: *next_freq[%lu], old_freq = %lu, freq = %lu", __func__, cpu, *next_freq, old_freq, freq);
++
++		}
++	}
++}
++EXPORT_SYMBOL_GPL(mist_set_next_freq_hook);
++
++
++//set dflt ib by bwmon
++void mi_dflt_bwmon_update_cur_freq_hook(u32 new_dflt_ib,int hw_type)
++{
++	if (unlikely(dflt_debug))
++		pr_info("%s new ib:%d, cur ib:%d, hw_type:%d", __FUNCTION__, new_dflt_ib,
++			cur_dflt_ib[hw_type], hw_type);
++
++	cur_dflt_ib[hw_type] = new_dflt_ib;
++
++	if (need_boost_in_frame) {
++		pr_info("%s ", __FUNCTION__);
++		//queue_delayed_work(mist_wq, &ceiling_rem,
++		//	msecs_to_jiffies(1));
++	}
++}
++EXPORT_SYMBOL_GPL(mi_dflt_bwmon_update_cur_freq_hook);
++
++static void frame_record_items_reset(int record_items) {
++	struct mist_frame_stats *frame_record;
++	int cluster, j;//, i;
++
++	frame_record = &frame_stats_record[record_items];
++    frame_record->q2q_time = 0;
++    frame_record->ddr_freq = 0;
++
++	for(cluster = 0; cluster < 3; cluster++) {
++      frame_record->real_freq[cluster] = 0;
++	}
++
++	for (j = 0; j < 8; j++) {
++      frame_record->instruction[j] = 0;
++      frame_record->ipc[j] = 0;
++      frame_record->miss[j] = 0;
++      frame_record->stall_ratio[j] = 0;
++	}
++}
++
++void trigger_mist_dflt(void)
++{
++	struct dflt_latency_cpu_stats *stats;
++	int cpu = 0;
++	struct mist_frame_stats *prev_frame_record;
++
++	prev_frame_record = &frame_stats_record[cur_record];
++
++	if ((!mi_dflt_get_latency_enable()) && (dflt_bwmon_enable <= 0)) {
++		return;
++	}
++
++	if (unlikely(dflt_debug))
++		pr_info("%s enter ", __FUNCTION__);
++
++	dflt_latency_vote_start = false;
++	//1.trigger BW monitor
++	mi_dflt_set_bwmon_sample_start(DFLT_DDR, true);
++	mi_dflt_set_bwmon_sample_start(DFLT_LLCC, true);
++
++	//2.trigger memlat monitor
++	dflt_latency_cur_vote_counter = 0;
++	dflt_memlat_sample_start = true;
++	mist_memlat_vote_start = true;
++	mist_commit_mask = 0;
++	atomic_set(&mem_sample_counter, 0);
++
++	for_each_possible_cpu (cpu) {
++		stats = per_cpu(sampling_stats, cpu);
++		stats->dflt_latency_sample_start = true;
++	}
++	last_frame_start_time = frame_start_time;
++
++	frame_start_time = ktime_get();
++	frame_index ++;
++	if(last_frame_start_time) {
++		prev_frame_record-> q2q_time = ktime_us_delta(frame_start_time, last_frame_start_time);
++
++		if (unlikely(dflt_ftrace_debug)) {
++			trace_printk("frame_index = %llu, q2q_time = %llu \n",frame_index, prev_frame_record-> q2q_time);
++		}
++		//cur_ddr_clk = get_cur_DDR_freq();
++		//prev_frame_record-> ddr_freq = cur_ddr_clk;
++
++		//pr_err("%s ddr_fp on cur_ddr_clk  %u", __FUNCTION__, cur_ddr_clk);
++		cur_record++;
++		cur_record %= FRAME_STATS_RECORD;
++	}
++	if (!hrtimer_active(&dflt_timer))
++		hrtimer_start(&dflt_timer, ms_to_ktime(0), HRTIMER_MODE_REL);
++
++	if(mi_dflt_get_latency_enable() && mist_memlat_vote_enable) {
++		if(hrtimer_active(&memlat_vote_timer))
++			return;
++
++		hrtimer_start(&memlat_vote_timer, ms_to_ktime(1), HRTIMER_MODE_REL);
++	}
++}
++EXPORT_SYMBOL_GPL(trigger_mist_dflt);
++
++void mist_update_rel_freq(struct cpufreq_policy *policy, unsigned long next_freq)
++{
++	struct mist_frame_stats  *prev_frame_record;
++	unsigned int prev_record, cur_record_items = cur_record;
++	int cid, cpu_cl = policy->cpu;
++
++	if (unlikely(cur_record_items == 0))
++		prev_record = FRAME_STATS_RECORD - 1;
++	else
++		prev_record = cur_record_items - 1;
++
++	cid = cluster[cpu_cl];
++	prev_frame_record = &frame_stats_record[prev_record];
++
++	//record real util&freq
++	prev_frame_record->real_freq[cid] = next_freq;
++}
++EXPORT_SYMBOL_GPL(mist_update_rel_freq);
++
++void mi_dflt_process_raw_ctrs_hook(int dflt_cpu, u64 cycle_data, u64 stall_data)
++{
++	int cpu = dflt_cpu;
++	struct mist_frame_stats *prev_frame_record;
++	struct dflt_latency_cpu_stats *stats = per_cpu(sampling_stats, cpu);
++	u64 delta_cpu = 0;
++	u64 delta_stall = 0;
++	u32 be = 0;
++
++	prev_frame_record = &frame_stats_record[cur_record];
++
++	if (unlikely(dflt_debug == 5))
++		pr_info("%s cpu: %d cycle_data: %llu, stall_data: %llu",
++			__FUNCTION__, cpu, cycle_data, stall_data);
++
++	stats->curr_ctrs[CYC_EV_IDX] = cycle_data;
++	stats->curr_ctrs[BE_STALL_IDX] = stall_data;
++	delta_cpu = stats->curr_ctrs[CYC_EV_IDX] - stats->prev_ctrs[CYC_EV_IDX];
++	delta_stall = stats->curr_ctrs[BE_STALL_IDX] - stats->prev_ctrs[BE_STALL_IDX];
++
++	if(delta_cpu) {
++		be = mult_frac(1024, delta_stall, delta_cpu);
++		prev_frame_record->stall_ratio[dflt_cpu] = mult_frac(be, be_procent, 100);
++		if (unlikely(dflt_debug))
++			pr_info("%s cpu: %d stall_ratio: %u",__FUNCTION__, cpu, prev_frame_record->stall_ratio[dflt_cpu]);
++	}
++}
++EXPORT_SYMBOL_GPL(mi_dflt_process_raw_ctrs_hook);
++
++void mi_dflt_calculate_dflt_lantancy_hook(int hw_type, int cpu, s64 delta_us,
++					  u64 instructions, u64 miss,
++					  u64 cycles)
++{
++	struct dflt_latency_cpu_stats *stats = per_cpu(sampling_stats, cpu);
++	int i;
++	u64 valid_cycles;
++	struct mist_frame_stats  *prev_frame_record;
++	unsigned int prev_record, cur_record_items = cur_record;
++
++	if (unlikely(cur_record_items == 0))
++		prev_record = FRAME_STATS_RECORD - 1;
++	else
++		prev_record = cur_record_items - 1;
++
++	prev_frame_record = &frame_stats_record[prev_record];
++
++	if (unlikely(dflt_debug == 5))
++		pr_info(" %s  cpu:%d, delta_us:%lld!, instructions:%llu, miss:%llu, cycles:%llu\n",
++			__func__, cpu, delta_us, instructions, miss, cycles);
++
++	if (!stats) {
++		pr_info(" %s  stat\n", __func__);
++		return;
++	}
++
++	if ((hw_type >= NUM_DFLT_HW_TYPES) || (hw_type < DFLT_DDR)) {
++		if (unlikely(dflt_debug == 5))
++			pr_info(" %s  invalid hw type: %d\n", __func__,
++				hw_type);
++		return;
++	}
++
++	if (hw_type == DFLT_DDR) {
++		for (i = 0; i < NUM_DFLT_EVS; i++) {
++			if (!dflt_ev_ids[i])
++				continue;
++			stats->delta_ctrs[i] =
++				stats->curr_ctrs[i] - stats->prev_ctrs[i];
++			if (unlikely(dflt_debug == 5))
++				pr_info(" %s, id =  %d,curr_ctrs:%llu, del: %llu, prev:%llu!\n",
++					__func__, i, stats->curr_ctrs[i],
++					stats->delta_ctrs[i], stats->prev_ctrs[i]);
++		}
++		memcpy(&stats->prev_ctrs, &stats->curr_ctrs, sizeof(stats->curr_ctrs));
++	}
++
++	stats->spm[hw_type] = stats->delta_ctrs[BE_STALL_IDX];
++
++	stats->freq_mhz = stats->delta_ctrs[CYC_EV_IDX] / delta_us;
++	if (unlikely(dflt_debug))
++		pr_info(" %s, orgin spm:%u, freq_mhz: %d, cycle %llu!\n",
++			__func__, stats->spm[hw_type], stats->freq_mhz,
++			stats->delta_ctrs[CYC_EV_IDX]);
++
++	stats->ll_miss = miss;
++
++	if (miss)
++		stats->spm[hw_type] /= miss;
++
++	// if (cycles)
++	//  	stats->spm[hw_type] = mult_frac(1024, stats->delta_ctrs[BE_STALL_IDX], cycles);
++
++	valid_cycles = cycles - stats->delta_ctrs[BE_STALL_IDX];
++	stats->ips = mult_frac(100, instructions, cycles);
++	if (unlikely(dflt_debug == 5))
++		pr_info(" %s, orgin cycles :%llu, stall: %llu,valid_cycles: %llu, instructions: %llu,ips: %u!\n",
++			__func__, cycles, stats->delta_ctrs[BE_STALL_IDX],
++			valid_cycles, instructions, stats->ips);
++
++	//mi_dflt_set_latency_sample_start(false);
++
++	prev_frame_record->ipc[cpu] = mult_frac(100, instructions, cycles);
++	prev_frame_record->miss[cpu] = miss;
++	prev_frame_record->stall_ratio[cpu] = mult_frac(1024, stats->delta_ctrs[BE_STALL_IDX], cycles);
++	prev_frame_record->instruction[cpu] = instructions;
++
++	if (hw_type == DFLT_DDR)
++		if (unlikely(dflt_ftrace_debug)) {
++			trace_printk("frame_index = %llu, cpu = %d, ipc = %llu, miss = %llu, stall_ratio= %u, instruction = %llu\n", frame_index, cpu,
++											prev_frame_record->ipc[cpu], prev_frame_record->miss[cpu], prev_frame_record->stall_ratio[cpu],
++											prev_frame_record->instruction[cpu]);
++		}
++
++
++	if (unlikely(dflt_debug))
++		pr_info(" %s cpu:%d, ips:%u, spm:%u!\n", __func__, cpu,
++			stats->ips, stats->spm[hw_type]);
++}
++EXPORT_SYMBOL_GPL(mi_dflt_calculate_dflt_lantancy_hook);
++
++void mi_dflt_calculate_mon_sampling_freq_hook(cpumask_t cpus, int hw_type)
++{
++	struct dflt_latency_cpu_stats *stats;
++	int cpu = 0; //max_cpu = cpumask_first(&cpus);
++	//u32 max_memfreq;
++	u32 max_spm_cpufreq = 0;
++	u32 miss_delta, miss_delta_pct;
++	//u32 hw = hw_type;
++	u32 max_spm = 0, avg_spm = 0; // max_l2miss_ratio = 0;
++	u32 i, spm_max_vote_khz = 0; //j, vote_idx,
++	u64 max_miss = 0;
++
++	if (hw_type != DFLT_DDR) {
++		if (unlikely(dflt_debug))
++			pr_info(" %s  invalid hw type: %d\n", __func__,
++				hw_type);
++
++		return;
++	}
++
++	if (dflt_cpu_mask_debug) {
++		for_each_cpu (cpu, to_cpumask(&dflt_cpu_mask_debug)) {
++			stats = per_cpu(sampling_stats, cpu);
++			if (unlikely(dflt_debug))
++				pr_info(" %s  stat, cpu: %d\n", __func__, cpu);
++
++			if (!stats) {
++				return;
++			}
++
++			max_miss = max(stats->ll_miss, max_miss);
++			max_spm_cpufreq = max(max_spm_cpufreq, stats->freq_mhz);
++			max_spm = max(stats->spm[hw_type], max_spm);
++		}
++	} else {
++		for_each_cpu (cpu, &cpus) {
++			stats = per_cpu(sampling_stats, cpu);
++
++			if (!stats) {
++				pr_info(" %s  stat\n", __func__);
++				return;
++			}
++
++			max_miss = max(stats->ll_miss, max_miss);
++			max_spm_cpufreq = max(max_spm_cpufreq, stats->freq_mhz);
++			max_spm = max(stats->spm[hw_type], max_spm);
++		}
++	}
++
++	if (unlikely(dflt_debug))
++		pr_info(" %s, max_spm:%d, max_spm_cpufreq: %d!\n", __func__,
++			max_spm, max_spm_cpufreq);
++
++	if (max_spm < dflt_spm_low_threshold) {
++		dflt_ddr_ib_scale = dflt_ddr_ib_scale_low;
++	} else if (max_spm > dflt_spm_high_threshold) {
++		dflt_ddr_ib_scale = dflt_ddr_ib_scale_high;
++	}
++
++	sampled_max_spm[sampled_spm_idx] = max_spm; //1.record current spm
++	sampled_max_cpu_freq[sampled_spm_idx] =
++		max_spm_cpufreq; //2.record current cpu frequency
++	sampled_spm_idx =
++		(sampled_spm_idx + 1) %
++		spm_window_size; //3.update spm index, window size = 20
++
++	for (i = 0; i < spm_window_size; i++) {
++		avg_spm += sampled_max_spm[i];
++		max_spm_cpufreq = max(max_spm_cpufreq, sampled_max_cpu_freq[i]);
++	} //4.update avg spm and max cpu freq
++
++	avg_spm = avg_spm / spm_window_size; //5.cal avg spm
++	if (unlikely(dflt_debug))
++		pr_info(" %s, avg_spm:%d!\n", __func__, avg_spm);
++	if ((avg_spm >= spm_thres) &&
++	    (max_spm_cpufreq >=
++	     SPM_FREQ_THRES)) //(max_l2miss_ratio && max_l2miss_ratio
++		//< L2MISS_RATIO_THRES)
++		spm_vote_inc_steps++; //6.update vote inc steps
++	else if (avg_spm < disable_spm_value && spm_vote_inc_steps >= 1)
++		spm_vote_inc_steps--;
++
++	if (spm_vote_inc_steps && max_miss < prev_max_miss) {
++		miss_delta = prev_max_miss - max_miss;
++		miss_delta_pct = mult_frac(100, miss_delta, prev_max_miss);
++		if (miss_delta_pct >= MISS_DELTA_PCT_THRES)
++			spm_vote_inc_steps = 0;
++	}
++	prev_max_miss = max_miss;
++	if (max_spm_cpufreq < SPM_CPU_FREQ_IGN)
++		spm_vote_inc_steps = 0;
++	if (spm_vote_inc_steps) {
++		if (max_spm_cpufreq < spm_freq_map[0].cpufreq_mhz)
++			spm_max_vote_khz = spm_freq_map[0].memfreq_khz;
++		else if (max_spm_cpufreq < spm_freq_map[1].cpufreq_mhz)
++			spm_max_vote_khz = spm_freq_map[1].memfreq_khz;
++		else
++			spm_max_vote_khz = max_ddr_ib; //7. calc spm vote freq
++	}
++	last_ddr_latency_ib = spm_max_vote_khz;
++	if (unlikely(dflt_debug))
++		pr_info(" %s  spm_max_vote_khz:%d! spm_vote_inc_steps : %d, prev_max_miss : %llu\n",
++			__func__, spm_max_vote_khz, spm_vote_inc_steps,
++			prev_max_miss);
++}
++
++EXPORT_SYMBOL_GPL(mi_dflt_calculate_mon_sampling_freq_hook);
++
++void mi_dflt_update_memlat_fp_vote_hook(struct dcvs_freq *voted_freqs, int grp)
++{
++	int i;
++	if (grp < 0) {
++		return;
++	}
++
++		if (voted_freqs[grp].ib < 0)
++			pr_err(" %s min ib:%d, grp:%d!\n", __func__,
++				voted_freqs[grp].ib, grp);
++
++
++	if (grp <= dflt_memlat_vote_type) {
++		//voted_freqs[grp].ib = max(voted_freqs[grp].ib, last_ddr_latency_ib);
++		voted_freqs[grp].ib = min(voted_freqs[grp].ib, max_ddr_ib);
++		voted_freqs[grp].ib = (voted_freqs[grp].ib * dflt_ddr_ib_scale) / 100;
++		if(dflt_ddr_boost) {
++			for(i = 0; i < 7; i++) {
++				if(voted_freqs[grp].ib < ddr_freq_map[i]) {
++					voted_freqs[grp].ib = ddr_freq_map[i];
++					break;
++				}
++			}
++		}
++
++		if (unlikely(dflt_debug))
++			pr_info("%s  ib:%d, grp:%d!\n", __func__,
++				voted_freqs[grp].ib, grp);
++	}
++}
++EXPORT_SYMBOL_GPL(mi_dflt_update_memlat_fp_vote_hook);
++
++void register_mi_dflt_bw_update_cb(mi_dflt_bw_update_cb f)
++{
++	dflt_bw_update_cb = f;
++}
++EXPORT_SYMBOL_GPL(register_mi_dflt_bw_update_cb);
++
++
++void unregister_mi_dflt_bw_update_cb(void)
++{
++	dflt_bw_update_cb = NULL;
++}
++EXPORT_SYMBOL_GPL(unregister_mi_dflt_bw_update_cb);
++
++void register_mi_dflt_lat_update_cb(mi_dflt_lat_update_cb f, struct hrtimer *timer, mi_dflt_lat_cal_cb cal_f)
++{
++	dflt_lat_update_cb = f;
++	dflt_lat_vote_timer = timer;
++	dflt_lat_cal_cb = cal_f;
++}
++EXPORT_SYMBOL_GPL(register_mi_dflt_lat_update_cb);
++
++void unregister_mi_dflt_lat_update_cb(void)
++{
++	dflt_lat_update_cb = NULL;
++	dflt_lat_vote_timer = NULL;
++	dflt_lat_cal_cb = NULL;
++}
++EXPORT_SYMBOL_GPL(unregister_mi_dflt_lat_update_cb);
++
++void dlft_get_latency(void)
++{
++	int ret, cpu, cur_cpu = smp_processor_id();
++	struct dflt_latency_cpu_stats *stats;
++	struct dflt_latency_cpu_stats *cur_stats = per_cpu(sampling_stats, cur_cpu);
++	ktime_t now = ktime_get();
++
++	if (!mi_dflt_get_latency_sample_start())
++		return;
++
++	if (unlikely(dflt_debug))
++		pr_info(" %s enter, cur_cpu: %d\n", __func__, cur_cpu);
++
++	if (dflt_lat_update_cb == NULL) {
++		pr_info(" %s dflt_lat_update_cb is null \n", __func__);
++		return;
++	}
++
++	//spin_lock_irqsave(&dflt_commit_lock, flags);
++	mi_dflt_set_latency_sample_start(false);
++
++	cur_stats->raw_ctrs.num_evs = 0;
++	ret = qcom_pmu_read_all_local(&cur_stats->raw_ctrs);
++	if (ret < 0 || cur_stats->raw_ctrs.num_evs == 0) {
++		pr_err("error reading pmu counters on cpu%d: %d\n", cur_cpu, ret);
++	} else {
++		dflt_lat_update_cb(cur_cpu, now, &cur_stats->raw_ctrs);
++		mi_dflt_process_raw_ctrs_hook(cur_cpu, cur_stats->raw_ctrs.ev_data[1], cur_stats->raw_ctrs.ev_data[3]);
++	}
++
++	for_each_possible_cpu(cpu) {
++		if (cpu == cur_cpu)
++			continue;
++
++		stats = per_cpu(sampling_stats, cpu);
++		stats->raw_ctrs.num_evs = 0;
++		ret = qcom_pmu_read_all(cpu, &stats->raw_ctrs);
++		if (ret < 0 || stats->raw_ctrs.num_evs == 0) {
++			pr_err("error reading pmu counters on cpu%d: %d\n", cpu, ret);
++			continue;
++		}
++		dflt_lat_update_cb(cpu, now, &stats->raw_ctrs);
++		mi_dflt_process_raw_ctrs_hook(cpu, stats->raw_ctrs.ev_data[1], stats->raw_ctrs.ev_data[3]);
++	}
++
++	mi_dflt_set_latency_vote_start(true);
++}
++EXPORT_SYMBOL_GPL(dlft_get_latency);
++
++static enum hrtimer_restart queue_dflt_sample_start(struct hrtimer *timer)
++{
++	if (unlikely(dflt_debug)) {
++		pr_err(" start...%s %llu", __FUNCTION__,
++		       ktime_to_us(ktime_get()));
++	}
++
++	if ((mi_dflt_get_bwmon_enable()) && (dflt_bw_update_cb)) {
++		dflt_bw_update_cb();
++	}
++
++	return HRTIMER_NORESTART;
++}
++
++static enum hrtimer_restart queue_memlat_vote_start(struct hrtimer *timer)
++{
++	if (unlikely(dflt_debug)) {
++		pr_err(" start...%s %llu", __FUNCTION__,
++		       ktime_to_us(ktime_get()));
++	}
++
++	if(mi_dflt_get_latency_enable()){
++	    mi_dflt_set_latency_vote_start(true);
++	}
++
++	return HRTIMER_NORESTART;
++}
++
++
++static enum hrtimer_restart queue_dflt_vote_start(struct hrtimer *timer)
++{
++	u32 max_memfreq = 0;
++	int cid, hw_type;
++
++	if (unlikely(dflt_debug)) {
++		pr_err(" start...%s %llu", __FUNCTION__,
++		       ktime_to_us(ktime_get()));
++	}
++
++	if (dflt_lat_cal_cb == NULL) {
++		pr_info(" %s dflt_lat_cal_cb is null \n", __func__);
++		return HRTIMER_NORESTART;
++	}
++
++	dflt_lat_cal_cb();
++
++	for(hw_type = 0; hw_type < NUM_DFLT_HW_TYPES; hw_type ++) {
++		max_memfreq = 0;
++		for (cid = 0; cid < get_cluster_max_id(); cid++) {
++			max_memfreq = max(max_memfreq, cpufreq_to_memfreq(cid, mist_next_freq[cid], hw_type));
++		}
++		if (last_vote_freq[hw_type] == max_memfreq) {
++			cur_vote_freq[hw_type] = 0;
++			continue;
++		}
++
++		cur_vote_freq[hw_type] = max_memfreq;
++
++		if (unlikely(dflt_debug))
++			pr_err(" %s type: %d, max_memfreq: %d, cur_vote_freq: %d, last_vote_freq: %d!\n", __func__, hw_type, max_memfreq, cur_vote_freq[hw_type], last_vote_freq[hw_type]);
++	}
++
++	//TODO: L3  LLCC vote
++
++
++	if (work_pending(&fast_vote_work))
++		return HRTIMER_NORESTART;
++
++	queue_work(dflt_wq, &fast_vote_work);
++
++
++
++	return HRTIMER_NORESTART;
++}
++
++
++void mi_dflt_schedule_hook(void)
++{
++	int cpu = smp_processor_id();
++	//int ret;
++	//unsigned long flags;
++
++	//ktime_t now = ktime_get();
++
++	struct dflt_latency_cpu_stats *stats = per_cpu(sampling_stats, cpu);
++	//pr_err("mi_dflt_get_latency_enable..%s.", __FUNCTION__);
++
++	//if (mi_dflt_get_latency_enable() <= 3) {
++	//	return;
++	//}
++        //if(atomic_read(&mem_sample_counter) >= 1) {
++        //return;
++	//}
++
++	if (!stats->dflt_latency_sample_start)
++		return;
++
++	stats->dflt_latency_sample_start = false;
++
++	if (unlikely(dflt_debug))
++		pr_info(" %s enter, cur_cpu: %d\n", __func__, cpu);
++
++	if (dflt_lat_update_cb == NULL) {
++		pr_info(" %s dflt_lat_update_cb is null \n", __func__);
++		return;
++	}
++	//spin_lock_irqsave(&dflt_commit_lock, flags);
++
++	//atomic_inc(&mem_sample_counter);
++	dflt_lat_update_cb(cpu, frame_start_time, &stats->raw_ctrs);
++
++	//stats->raw_ctrs.num_evs = 0;
++	//ret = qcom_pmu_read_all_local(&stats->raw_ctrs);
++	//if (ret < 0 || stats->raw_ctrs.num_evs == 0) {
++	//	pr_err("error reading pmu counters on cpu%d: %d\n", cpu, ret);
++	//} else {
++	//	if (unlikely(dflt_debug))
++	//		pr_info(" %s qcom_pmu_read_all_local, num_evs: %d, mem_sample_counter %d\n",__func__, stats->raw_ctrs.num_evs ,atomic_read(&mem_sample_counter));
++	//	dflt_lat_update_cb(cpu, now, &stats->raw_ctrs);
++	//	mi_dflt_process_raw_ctrs_hook(cpu, stats->raw_ctrs.ev_data[1], stats->raw_ctrs.ev_data[3]);
++	//}
++
++    //if(atomic_read(&mem_sample_counter) >= 6) {
++		//dflt_lat_update_cb(8, now, &stats->raw_ctrs);
++	//}
++
++	//spin_unlock_irqrestore(&dflt_commit_lock, flags);
++}
++EXPORT_SYMBOL_GPL(mi_dflt_schedule_hook);
++
++static int dump_his_load_info(int index, struct seq_file *m, void *v)
++{
++	char cluster_name[4] = "lmb";
++	int j, i = index % FRAME_STATS_RECORD;
++	struct mist_frame_stats *cur_frame_stats_record = &frame_stats_record[i];
++
++	seq_printf(m, "{q2q = %llu us\n",
++			cur_frame_stats_record->q2q_time);
++
++	seq_printf(m, "ddr_freq = %u \n", cur_frame_stats_record->ddr_freq);
++
++
++	for (j = 0; j <= 2; j++) {
++		seq_printf(m, "[%c]: ", cluster_name[j]);
++		seq_printf(m, "%9llu  ", cur_frame_stats_record->real_freq[j]);
++	}
++	seq_printf(m, "\n");
++
++	for (j = 0; j < 8; j++) {
++		seq_printf(m, "[cpu %d]: ", j);
++		seq_printf(m, "ins %llu ", cur_frame_stats_record->instruction[j]);
++		seq_printf(m, "ipc %llu ", cur_frame_stats_record->ipc[j]);
++		seq_printf(m, "miss %llu ", cur_frame_stats_record->miss[j]);
++		seq_printf(m, "stall_ratio %u.\n", cur_frame_stats_record->stall_ratio[j]);
++	}
++
++	seq_printf(m, "}\n\n");
++	return 0;
++}
++
++
++static int history_load_show(struct seq_file *m, void *v)
++{
++	int i, index = 0;
++
++	index = cur_record;
++	for (i = index + 1; i < FRAME_STATS_RECORD; i++)
++		dump_his_load_info(i, m, v);
++	for (i = 0; i <= index; i++)
++		dump_his_load_info(i, m, v);
++	return 0;
++}
++
++
++static int parse_cluster_freq_map(struct device_node *silver_node,int hw_type,int num_map,int *cnt)
++{
++	cpumask_t cpus ;
++	int i,j,len,nf;
++	int ret ;
++	u32 data;
++
++	if (!silver_node) {
++		pr_err(" %s Invalid silver_node is null\n",__func__);
++		return 0;
++	}
++	if(hw_type >= NUM_DFLT_HW_TYPES || num_map >= NUM_CLUSTER_FREQ_MAPS) {
++		pr_err(" %s Invalid index: hw_type=%d, num_map=%d\n", __func__,hw_type, num_map);
++		return 0;
++	}
++	if(!of_get_property(silver_node,"qcom,cpulist",&len))
++	{
++		pr_err("  Failed to get qcom,cpulist len %d\n",len);
++		return 0;
++	}
++
++	cpumask_clear(&cpus);
++
++	for (i = 0 ; i < len/sizeof(u32) ; i++) {
++		cpumask_set_cpu((i + *cnt), &cpus);
++	}
++	*cnt += len/sizeof(u32);
++
++	mist_cpus[hw_type][num_map] = cpus;
++
++	if (!of_find_property(silver_node, COREDEV_TBL_PROP, &len)){
++		return 0;
++	}
++
++	len /= sizeof(u32);
++	if (len % NUM_COLS || len == 0)
++			return 0;
++	nf = len / NUM_COLS;
++	mist_map[hw_type][num_map] = kzalloc( (nf + 1) * sizeof(struct cpufreq_memfreq_map),
++				GFP_KERNEL);
++	if (!mist_map[hw_type][num_map])
++			return -1;
++	for (i = 0, j = 0; i < nf; i++, j += 2) {
++		ret = of_property_read_u32_index(silver_node, COREDEV_TBL_PROP,
++							j, &data);
++		if (ret < 0)
++			return -1;
++		mist_map[hw_type][num_map][i].cpufreq_mhz = data;
++
++		ret = of_property_read_u32_index(silver_node, COREDEV_TBL_PROP,
++							j + 1, &data);
++		if (ret < 0)
++			return -1;
++		mist_map[hw_type][num_map][i].memfreq_khz = data;
++		if (unlikely(dflt_debug))
++			pr_err("%s mist_map[%d][%d][%d].memfreq_khz: %d,mist_map[%d][%d][%d].cpufreq_mhz: %d\n",__func__,
++				hw_type,num_map,i,mist_map[hw_type][num_map][i].memfreq_khz,
++				hw_type,num_map,i,mist_map[hw_type][num_map][i].cpufreq_mhz);
++	}
++	return 1;
++}
++
++static int history_load_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, history_load_show, NULL);
++}
++
++static const struct proc_ops history_load_fops = {
++	.proc_open      = history_load_open,
++	.proc_read      = seq_read,
++	.proc_lseek    = seq_lseek,
++	.proc_release   = single_release,
++};
++
++static int parse_cluster_node_map(struct device_node *parent,int hw_type)
++{
++	int num_map = 0 ;
++	int cnt = 0;
++	struct device_node *child;
++	int ret;
++	for_each_available_child_of_node(parent, child) {
++		ret = parse_cluster_freq_map(child,hw_type,num_map,&cnt);
++		if (ret == -1) {
++			return -1;
++		}else if (ret == 0)
++			continue;
++		if(cnt >= MAX_CPU_NUM)
++			break;
++		num_map++;
++	}
++
++	return 1;
++}
++
++int mist_dflt_init(void)
++{
++	int ret = 0;
++	struct dflt_latency_cpu_stats *stats;
++	struct device_node *root_node;
++	struct device_node *ddr_node,*llcc_node,*l3_node;
++	int cpu = 0;
++	int i;
++
++	hrtimer_init(&dflt_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
++	dflt_timer.function = queue_dflt_sample_start;
++
++	frame_index = 0;
++
++	hrtimer_init(&dflt_vote_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
++	dflt_vote_timer.function = queue_dflt_vote_start;
++
++    hrtimer_init(&memlat_vote_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
++	memlat_vote_timer.function = queue_memlat_vote_start;
++
++	for_each_possible_cpu (cpu) {
++		stats = kzalloc(sizeof(*stats), GFP_KERNEL);
++		if (!stats) {
++			ret = -ENOMEM;
++			goto free_stats;
++		}
++		per_cpu(sampling_stats, cpu) = stats;
++		spin_lock_init(&stats->ctrs_lock);
++	}
++	mist_cluster_mask = (1 << get_cluster_max_id()) - 1;
++	root_node = of_find_node_by_name(NULL, "qcom,memlat");
++	if (!root_node) {
++		pr_err(" Failed to find node 'qcom,memlat'\n");
++		return -ENODEV;
++	}
++
++	ddr_node = of_get_child_by_name(root_node,"ddr");
++
++	llcc_node = of_get_child_by_name(root_node,"llcc");
++
++	l3_node = of_get_child_by_name(root_node,"l3");
++
++	of_node_put(root_node);
++
++	if ( parse_cluster_node_map(ddr_node,DFLT_DDR) == -1)
++		goto free_mistmap;
++	if ( parse_cluster_node_map(llcc_node,DFLT_LLCC) == -1)
++		goto free_mistmap;
++	if (parse_cluster_node_map(l3_node,DFLT_L3) == -1)
++		goto free_mistmap;
++	of_node_put(ddr_node);
++	of_node_put(llcc_node);
++	of_node_put(l3_node);
++
++	dflt_ev_ids[FE_STALL_IDX] = 0x23;
++	dflt_ev_data[FE_STALL_IDX].event_id = 0x23;
++	dflt_ev_data[FE_STALL_IDX].amu_id = 0xff;
++	dflt_ev_data[FE_STALL_IDX].cpus = 0xff;
++	dflt_ev_data[FE_STALL_IDX].cid = 0xff;
++
++	dflt_ev_ids[BE_STALL_IDX] = 0x24;
++	dflt_ev_data[BE_STALL_IDX].event_id = 0x24;
++	dflt_ev_data[BE_STALL_IDX].amu_id = 0x3;
++	dflt_ev_data[BE_STALL_IDX].cpus = 0xff;
++	dflt_ev_data[BE_STALL_IDX].cid = 0x03;
++
++	dflt_ev_ids[CYC_EV_IDX] = 0x11;
++	dflt_ev_data[CYC_EV_IDX].event_id = 0x11;
++	dflt_ev_data[CYC_EV_IDX].amu_id = 0x1;
++	dflt_ev_data[CYC_EV_IDX].cpus = 0xff;
++	dflt_ev_data[CYC_EV_IDX].cid = 0x00;
++
++	spm_thres = 200u;
++	//spm_drop_pct = 20;
++	spm_window_size = 10;
++	spm_freq_map[0].cpufreq_mhz = 1200;
++	spm_freq_map[1].cpufreq_mhz = 2100;
++	spm_freq_map[0].memfreq_khz = 1708000;
++	spm_freq_map[1].memfreq_khz = 2092000;
++
++
++	cpu_list_map[0].length = 6;
++	cpu_list_map[0].spm_thresh = 80;
++	cpu_list_map[0].cpus[0] = 0;
++	cpu_list_map[0].cpus[1] = 1;
++	cpu_list_map[0].cpus[2] = 2;
++	cpu_list_map[0].cpus[3] = 3;
++	cpu_list_map[0].cpus[4] = 4;
++	cpu_list_map[0].cpus[5] = 5;
++
++	cpu_list_map[1].length = 2;
++	cpu_list_map[1].spm_thresh = 60;
++	cpu_list_map[1].cpus[0] = 6;
++	cpu_list_map[1].cpus[1] = 7;
++
++	cpu_list_map[2].length = 2;
++	cpu_list_map[2].spm_thresh = 40;
++	cpu_list_map[2].cpus[0] = 5;
++	cpu_list_map[2].cpus[1] = 6;
++
++	cpu_list_map[3].length = 1;
++	cpu_list_map[3].spm_thresh = 40;
++	cpu_list_map[3].cpus[0] = 7;
++
++	dflt_wq = alloc_workqueue("dflt_wq", WQ_HIGHPRI, 0);
++	if (!dflt_wq) {
++		ret = -EFAULT;
++		goto free_mistmap;
++	}
++	INIT_WORK(&fast_vote_work, commit_fast_vote);
++
++	pr_info("LINK: %s: inited!\n", __func__);
++	spin_lock_init(&dflt_commit_lock);
++	dflt_lat_vote_timer = NULL;
++
++	for (i = 0; i < FRAME_STATS_RECORD; i++) {
++		frame_record_items_reset(i);
++	}
++
++	frame_load_dir = proc_mkdir("mist", NULL);
++	history_load_entry =
++		proc_create("frame_history_load",
++			0664, frame_load_dir,
++			&history_load_fops);
++
++	return ret;
++
++free_mistmap:
++	for (int i = 0; i < NUM_DFLT_HW_TYPES; i++) {
++		for (int j = 0; j < NUM_CLUSTER_FREQ_MAPS; j++) {
++			if (mist_map[i][j])
++				kfree(mist_map[i][j]);
++		}
++	}
++free_stats:
++	for_each_possible_cpu (cpu) {
++		stats = per_cpu(sampling_stats, cpu);
++		if (stats) {
++			kfree(stats);
++		}
++	}
++	return ret;
++}
++EXPORT_SYMBOL_GPL(mist_dflt_init);
++
++static int __init mist_init(void)
++{
++	mist_dflt_init();
++	mist_gflt_init();
++	return 0;
++}
++
++static void __exit mist_exit(void)
++{
++	struct dflt_latency_cpu_stats *stats;
++	int cpu = 0;
++
++	for (int i = 0; i < NUM_DFLT_HW_TYPES; i++) {
++		for (int j = 0; j < NUM_CLUSTER_FREQ_MAPS; j++) {
++			if (mist_map[i][j])
++				kfree(mist_map[i][j]);
++		}
++	}
++
++	for_each_possible_cpu (cpu) {
++		stats = per_cpu(sampling_stats, cpu);
++		if (stats) {
++			kfree(stats);
++		}
++	}
++
++	if (frame_load_dir) {
++		if (history_load_entry)
++			proc_remove(history_load_entry);
++
++		proc_remove(frame_load_dir);
++	}
++}
++
++module_init(mist_init);
++module_exit(mist_exit);
++MODULE_LICENSE("GPL");
++MODULE_VERSION(MIST_VERSION);
++MODULE_DESCRIPTION("soc performance tuner developed by David");
++// END Performance_TurboSched
+\ No newline at end of file
+diff --git a/drivers/mihw/mist/mist_dflt.h b/drivers/mihw/mist/mist_dflt.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/mihw/mist/mist_dflt.h
+@@ -0,0 +1,30 @@
++// MIUI ADD: Performance_TurboSched
++#ifndef MIST_DFLT_H
++#define MIST_DFLT_H
++
++#include <soc/qcom/dcvs.h>
++#include <soc/qcom/pmu_lib.h>
++
++enum mist_ev_idx {
++	FE_STALL_IDX,
++	BE_STALL_IDX,
++	CYC_EV_IDX,
++	NUM_DFLT_EVS
++};
++
++enum dflt_hw_type {
++	DFLT_DDR,
++	DFLT_LLCC,
++	DFLT_L3,
++	NUM_DFLT_HW_TYPES
++};
++
++enum cluster_freq_map {
++	SILVER_FREQ_MAP=0,
++	GOLD_FREQ_MAP,
++	PRIME_FREQ_MAP,
++	NUM_CLUSTER_FREQ_MAPS
++};
++
++#endif
++// END Performance_TurboSched
+\ No newline at end of file
+diff --git a/drivers/mihw/mist/mist_gflt.c b/drivers/mihw/mist/mist_gflt.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/mihw/mist/mist_gflt.c
+@@ -0,0 +1,300 @@
++// MIUI ADD: Performance_TurboSched
++/*
++ * Copyright (c) Xiaomi Technologies Co., Ltd. 2019. All rights reserved.
++ *
++ * File name: mist_gflt.c
++ * Descrviption: gpu frame load tracker
++ * Author: guchao1@xiaomi.com
++ * Version: 1.0
++ * Date:  2023/03/01
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ */
++#define pr_fmt(fmt) "mist-gflt: " fmt
++#include <linux/module.h>
++#include <linux/mi_soc.h>
++#include <linux/pm_qos.h>
++#include "mist_gflt.h"
++
++struct gflt_work_struct {
++	struct work_struct work;
++	struct workqueue_struct *wq;
++};
++
++static int gflt_debug = 0;
++module_param(gflt_debug, uint, 0644);
++
++static unsigned int sync_cost_thresh = 3; /*ms*/
++module_param(sync_cost_thresh, uint, 0644);
++
++static unsigned int gflt_slack_time_jif = 3 * HZ; /*3S*/
++module_param(gflt_slack_time_jif, uint, 0644);
++
++static unsigned int gflt_update_freq_failed;
++module_param(gflt_update_freq_failed, uint, 0644);
++
++static struct devfreq *gpu_devfreq;
++static u64 last_update_time;
++static int gflt_prepared = 0;
++static int gflt_enable = 0;
++static bool mi_soc_governor_enable = false;
++static unsigned int frame_period_thresh  = 8; /*ms*/
++static struct gflt_work_struct gflt_freq_adjwork;
++static struct delayed_work slack_work;
++static struct gflt_load_info gpubw_gflt_load;
++static struct gflt_load_info adreno_gflt_load;
++extern int devfreq_update_target(struct devfreq *devfreq, unsigned long freq);
++extern u32 get_ddr_freq(void);
++typedef int (*MI_SOC_FREQ_ADJHOOK)(struct devfreq *devf, unsigned int min_ms);
++struct soc_freq_update_call {
++	MI_SOC_FREQ_ADJHOOK f;
++};
++struct soc_freq_update_call soc_freq_update_hook[SOC_DEV_NUM];
++
++void mi_soc_register_freq_adjhook(char *name, enum SOC_FREQ_MOD mod,
++	MI_SOC_FREQ_ADJHOOK f)
++{
++	if (!f || mod >= SOC_DEV_NUM)
++		return;
++
++	pr_info("%s %s %d %s\n", __FUNCTION__, name , mod,
++		(f ? "register" : "unregister"));
++	soc_freq_update_hook[mod].f = f;
++}
++EXPORT_SYMBOL_GPL(mi_soc_register_freq_adjhook);
++
++bool mi_gpu_flt_working(bool print, const char *func)
++{
++	ktime_t now, delta;
++	u64 frame_period_max_thresh = (frame_period_thresh << 1) * NSEC_PER_MSEC;
++
++	if (!mi_soc_governor_enable) {
++		if (unlikely(gflt_debug && print))
++				pr_info("now func %s-mi_soc_governor_enable is false\n",
++					(func ? func : "nop"));
++		return false;
++	}
++
++	now = ktime_get();
++	delta = now - last_update_time;
++	if (unlikely(gflt_debug && print)) {
++		if (delta >= frame_period_max_thresh)
++			pr_info("now %llu last %llu delta %llu thresh %llu runfunc %s\n",
++				now, last_update_time,
++				now - last_update_time,
++				frame_period_max_thresh,
++				(func ? func : "nop"));
++	}
++
++	return delta < frame_period_max_thresh;
++}
++EXPORT_SYMBOL_GPL(mi_gpu_flt_working);
++
++static int set_gflt_enable(const char *buf,
++				   const struct kernel_param *kp)
++{
++	unsigned int val = 0;
++	if (sscanf(buf, "%u\n", &val) != 1) {
++		return -EINVAL;
++	}
++	gflt_enable = val;
++	return 0;
++}
++
++static int get_gflt_enable(char *buf, const struct kernel_param *kp)
++{
++	return snprintf(buf, PAGE_SIZE, "%d \n", gflt_enable);
++}
++
++static const struct kernel_param_ops param_ops_gflt_enable = {
++	.set = set_gflt_enable,
++	.get = get_gflt_enable,
++};
++module_param_cb(gflt_enable, &param_ops_gflt_enable, NULL, 0644);
++
++int mi_get_gflt_enable(void)
++{
++	return gflt_enable;
++}
++
++void notify_gflt_frame_period_thresh(unsigned int new_thresh)
++{
++	frame_period_thresh = new_thresh;
++}
++EXPORT_SYMBOL_GPL(notify_gflt_frame_period_thresh);
++
++void set_gpubw_gflt_load(u64 total_time, u64 busy_time, u64 ram_time, u64 ram_wait)
++{
++	u64 ddr_freq = (u64)get_ddr_freq();
++	do_div(ddr_freq, 1000);
++
++	if (!gflt_enable)
++		return;
++
++	gpubw_gflt_load.total_time = total_time;
++	gpubw_gflt_load.busy_time = busy_time;
++	gpubw_gflt_load.ram_time = ram_time;
++	gpubw_gflt_load.ram_wait = ram_wait;
++
++	/*
++	 * ram_time: Number of DDR read/write clock cycles
++	 * ram_wait: Number of cycles GPU is stalled by DDR
++	 * change the cycles to time(us)
++	 */
++	do_div(gpubw_gflt_load.ram_time, ddr_freq);
++	do_div(gpubw_gflt_load.ram_wait, ddr_freq);
++
++	if (unlikely(gflt_debug))
++		trace_printk("gpubw total = %llu, busy = %llu, ram_time = %llu, ram_wait = %llu\n",
++			gpubw_gflt_load.total_time, gpubw_gflt_load.busy_time,
++			gpubw_gflt_load.ram_time, gpubw_gflt_load.ram_wait);
++}
++EXPORT_SYMBOL_GPL(set_gpubw_gflt_load);
++
++struct gflt_load_info get_gpubw_gflt_load(void)
++{
++	return gpubw_gflt_load;
++}
++EXPORT_SYMBOL_GPL(get_gpubw_gflt_load);
++
++void set_adreno_gflt_load(u64 total_time, u64 busy_time,  u64 ram_time, u64 ram_wait)
++{
++	u64 ddr_freq = (u64)get_ddr_freq();
++	do_div(ddr_freq, 1000);
++
++	if (!gflt_enable)
++		return;
++
++	adreno_gflt_load.total_time = total_time;
++	adreno_gflt_load.busy_time = busy_time;
++	adreno_gflt_load.ram_time = ram_time;
++	adreno_gflt_load.ram_wait = ram_wait;
++
++	/*
++	 * ram_time: Number of DDR read/write clock cycles
++	 * ram_wait: Number of cycles GPU is stalled by DDR
++	 * change the cycles to time(us)
++	 */
++	do_div(adreno_gflt_load.ram_time, ddr_freq);
++	do_div(adreno_gflt_load.ram_wait, ddr_freq);
++
++	if (unlikely(gflt_debug))
++		trace_printk("adreno total = %llu, busy = %llu, ram_time = %llu, ram_wait = %llu\n",
++			adreno_gflt_load.total_time, adreno_gflt_load.busy_time,
++			adreno_gflt_load.ram_time, adreno_gflt_load.ram_wait);
++}
++EXPORT_SYMBOL_GPL(set_adreno_gflt_load);
++
++struct gflt_load_info get_adreno_gflt_load(void)
++{
++	return adreno_gflt_load;
++}
++EXPORT_SYMBOL_GPL(get_adreno_gflt_load);
++
++static void do_gpu_freq_update_async(struct workqueue_struct *migt_wq)
++{
++	gflt_freq_adjwork.wq = migt_wq;
++	queue_work(migt_wq, &gflt_freq_adjwork.work);
++}
++
++static void do_slack_work(struct work_struct *work)
++{
++	if (unlikely(gflt_debug))
++		pr_info("slack_work running now %llu last gpufreq change time %llu\n",
++		ktime_get(), last_update_time);
++
++	mi_soc_governor_enable = false;
++}
++
++static void do_freq_adjwork(struct work_struct *work)
++{
++	int failed;
++	bool work_pending = false;
++	ktime_t tm1, delta;
++	struct gflt_work_struct *gflt_work =
++			container_of(work, struct gflt_work_struct, work);
++
++	if (!gflt_enable || !gflt_prepared)
++		return;
++
++	tm1 = ktime_get();
++	delta = tm1 - last_update_time;
++	if (delta < (frame_period_thresh >> 1) * NSEC_PER_MSEC)
++		return;
++
++	if (!soc_freq_update_hook[GPU_DEV].f)
++		return;
++
++	mi_soc_governor_enable = true;
++	failed = soc_freq_update_hook[GPU_DEV].f(gpu_devfreq,
++				frame_period_thresh >> 1);
++	if (failed) {
++		gflt_update_freq_failed++;
++		if (unlikely(gflt_debug))
++			pr_info("mi_soc_gov_update_gpufreq failed\n");
++	} else {
++		if (unlikely(gflt_debug))
++			pr_info("soc_freq_update_hook GPU_DEV now %llu\n", tm1);
++		last_update_time = ktime_get();
++	}
++
++	work_pending = cancel_delayed_work_sync(&slack_work);
++	if (unlikely(delta > sync_cost_thresh && gflt_debug) && work_pending) {
++		delta = (ktime_get() - tm1) / NSEC_PER_MSEC;
++		pr_info("cancel_delayed_work_sync slack work cost %llu ms", delta);
++	}
++	queue_delayed_work(gflt_work->wq, &slack_work, gflt_slack_time_jif);
++}
++
++void trigger_mist_gflt(struct workqueue_struct *migt_wq)
++{
++	if (!gflt_enable || !gflt_prepared)
++		return;
++
++	if (!migt_wq)
++		return;
++
++	if (unlikely(gflt_debug))
++		pr_info("%s enter", __FUNCTION__);
++
++	do_gpu_freq_update_async(migt_wq);
++}
++EXPORT_SYMBOL_GPL(trigger_mist_gflt);
++
++void mist_gflt_start(struct devfreq *devf)
++{
++	pr_info("%s start", __FUNCTION__);
++	if (unlikely(!devf || !devf->profile)) {
++		return;
++	}
++
++	if (gpu_devfreq != NULL && devf != gpu_devfreq) {
++		return;
++	}
++	gpu_devfreq = devf;
++	gflt_prepared = 1;
++
++}
++EXPORT_SYMBOL_GPL(mist_gflt_start);
++
++void mist_gflt_stop(struct devfreq *devf)
++{
++	if (unlikely(!devf || (gpu_devfreq != NULL && devf != gpu_devfreq)))
++		return;
++
++	gpu_devfreq = NULL;
++	gflt_prepared = 0;
++}
++EXPORT_SYMBOL_GPL(mist_gflt_stop);
++
++int mist_gflt_init(void)
++{
++	INIT_WORK(&gflt_freq_adjwork.work, do_freq_adjwork);
++	INIT_DELAYED_WORK(&slack_work, do_slack_work);
++	pr_info("LINK: %s: inited!\n", __func__);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(mist_gflt_init);
++// END Performance_TurboSched
+diff --git a/drivers/mihw/mist/mist_gflt.h b/drivers/mihw/mist/mist_gflt.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/mihw/mist/mist_gflt.h
+@@ -0,0 +1,15 @@
++// MIUI ADD: Performance_TurboSched
++#ifndef MIST_GFLT_H
++#define MIST_GFLT_H
++
++struct gflt_load_info {
++	u64 total_time;
++	u64 busy_time;
++	u64 ram_time;
++	u64 ram_wait;
++};
++
++int mi_get_gflt_enable(void);
++
++#endif
++// END Performance_TurboSched
+diff --git a/drivers/mihw/mist/mist_lc.c b/drivers/mihw/mist/mist_lc.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/mihw/mist/mist_lc.c
+@@ -0,0 +1,119 @@
++// MIUI ADD: Performance_TurboSched
++/*
++ * Copyright (c) Xiaomi Technologies Co., Ltd. 2024. All rights reserved.
++ *
++ * File name: mist_lc.c
++ * Descrviption: load calibration
++ * Author: guchao1@xiaomi.com
++ * Version: 1.0
++ * Date:  2024/03/01
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ */
++
++#define pr_fmt(fmt) "mist-lc: " fmt
++#include "mist_lc.h"
++
++static int lc_debug = 0;
++module_param(lc_debug, uint, 0644);
++
++static int gflt_wait_threshold = 10;
++module_param(gflt_wait_threshold, uint, 0644);
++
++extern struct gflt_load_info get_adreno_gflt_load(void);
++extern struct gflt_load_info get_gpubw_gflt_load(void);
++
++#ifdef CONFIG_MI_SOC_DFLT
++extern void trigger_mist_dflt(void);
++extern u32* mi_dflt_get_ddr_frame_load(void);
++#endif
++
++#ifdef CONFIG_MI_SOC_GFLT
++extern void trigger_mist_gflt(struct workqueue_struct *wq);
++#endif
++
++#ifdef CONFIG_MI_SOC_DFLT
++extern int mist_perf_api_enable(void);
++#endif
++
++u64 gpu_load_calibration(void)
++{
++	unsigned int ram_wait_percent;
++	struct gflt_load_info adreno_gflt_load;
++	if (!mi_get_gflt_enable())
++		return 0;
++
++	adreno_gflt_load = get_adreno_gflt_load();
++
++	if (unlikely(lc_debug))
++		trace_printk("adreno total = %llu, busy = %llu, ram_time = %llu, ram_wait = %llu\n",
++			      adreno_gflt_load.total_time, adreno_gflt_load.busy_time,
++			      adreno_gflt_load.ram_time, adreno_gflt_load.ram_wait);
++
++	if (adreno_gflt_load.total_time > 0) {
++		ram_wait_percent = (100 * (unsigned int)adreno_gflt_load.ram_wait) /
++				   (unsigned int) adreno_gflt_load.ram_time;
++		if (ram_wait_percent > gflt_wait_threshold && adreno_gflt_load.busy_time > adreno_gflt_load.ram_wait)
++			return adreno_gflt_load.busy_time - adreno_gflt_load.ram_wait;
++	}
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(gpu_load_calibration);
++
++/* /sys/devices/platform/soc/3d00000.qcom,kgsl-3d0/kgsl-busmon/devfreq/kgsl-busmon/sampling_interval */
++u64 gpubw_load_calibration(void)
++{
++	unsigned int ram_wait_percent;
++	struct gflt_load_info gpubw_gflt_load;
++	if (!mi_get_gflt_enable())
++		return 0;
++
++	gpubw_gflt_load = get_gpubw_gflt_load();
++
++	if (unlikely(lc_debug))
++		trace_printk("gpubw total = %llu, busy = %llu, ram_time = %llu, ram_wait = %llu\n",
++			      gpubw_gflt_load.total_time, gpubw_gflt_load.busy_time,
++			      gpubw_gflt_load.ram_time, gpubw_gflt_load.ram_wait);
++
++	if (gpubw_gflt_load.total_time > 0) {
++		ram_wait_percent = (100 * (unsigned int)gpubw_gflt_load.ram_wait) /
++				   (unsigned int) gpubw_gflt_load.ram_time;
++		if (ram_wait_percent > gflt_wait_threshold && gpubw_gflt_load.busy_time > gpubw_gflt_load.ram_wait)
++			return gpubw_gflt_load.busy_time - gpubw_gflt_load.ram_wait;
++	}
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(gpubw_load_calibration);
++
++u64 cpu_load_calibration(void)
++{
++	return 0;
++}
++
++u64 ddr_load_calibration(void)
++{
++	u32* ddr_frame_load = NULL;
++	ddr_frame_load = mi_dflt_get_ddr_frame_load();
++	return 0;
++}
++void trigger_mist_load_tracking(struct workqueue_struct *migt_wq)
++{
++	#ifdef CONFIG_MI_SOC_DFLT
++	if(mist_perf_api_enable()&&!migt_wq){
++		trigger_mist_dflt();
++		if(unlikely(lc_debug))
++			pr_info("%s walt enter ", __FUNCTION__);
++	}else if(!mist_perf_api_enable()&&migt_wq){ 
++		trigger_mist_dflt();
++		trigger_mist_gflt(migt_wq);
++		if(unlikely(lc_debug))
++			pr_info("%s migt enter ", __FUNCTION__);
++	}
++	#endif
++}
++EXPORT_SYMBOL_GPL(trigger_mist_load_tracking);
++// END Performance_TurboSched
+diff --git a/drivers/mihw/mist/mist_lc.h b/drivers/mihw/mist/mist_lc.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/mihw/mist/mist_lc.h
+@@ -0,0 +1,126 @@
++// MIUI ADD: Performance_TurboSched
++#ifndef MIST_LC_H
++#define MIST_LC_H
++
++#include <linux/module.h>
++#include <linux/mi_soc.h>
++#include "mist_dflt.h"
++#include "mist_gflt.h"
++#include <linux/cdev.h>
++#include <linux/device.h>
++
++u64 gpu_load_calibration(void);
++u64 gpubw_load_calibration(void);
++
++// ********************* 常量定义 *********************
++#define MIST_DRIVER_NAME     "mist_driver"    // 驱动名称
++#define MIST_DEVICE_NAME     "mist_device"    // 设备名称
++#define MIST_CLASS_NAME      "mist_class"     // 设备类名称
++#define MIST_MAJOR_DEV       0                // 动态分配主设备号
++#define MIST_MAX_DEVICES     4                // 最大支持设备数
++#define MIST_DATA_BUF_SIZE   256              // 数据缓冲区大小
++#define MIST_DEFAULT_TIMEOUT 5000             // 默认超时时间(ms)
++
++// 设备状态标志位
++#define MIST_FLAG_ACTIVE     0x01             // 设备激活状态
++#define MIST_FLAG_ERROR      0x02             // 错误状态
++
++// 调试级别
++enum mist_debug_levels {
++    MIST_DBG_OFF = 0,       // 关闭调试
++    MIST_DBG_ERR,           // 错误信息
++    MIST_DBG_WARN,          // 警告信息
++    MIST_DBG_INFO,          // 一般信息
++    MIST_DBG_VERBOSE        // 详细调试
++};
++
++// 调试级别
++enum mist_boost_types {
++    MIST_DEFAULT = 0,
++    MIST_PRE_BOOST,
++    MIST_GC_BOOST,
++    MIST_FB_BOOST,
++    MIST_GPU_BOOST,
++    MIST_GPU_OTHER
++};
++
++enum mist_GPU_load_levels {
++    MIST_GPU_DEFAULT = 0,
++    mist_GPU_load_levels_1,
++    mist_GPU_load_levels_2,
++    mist_GPU_load_levels_3,
++    mist_GPU_load_levels_4,
++    mist_GPU_load_levels_5,
++    mist_GPU_load_levels_6,
++    mist_GPU_load_levels_7,
++    mist_GPU_load_levels_8
++};
++
++enum mist_preboost_levels {
++    MIST_PRE_DEFAULT = 0,
++    mist_preboost_levels_1,
++    mist_preboost_levels_2,
++    mist_preboost_levels_3,
++    mist_preboost_levels_4,
++    mist_preboost_levels_5,
++    mist_preboost_levels_6,
++    mist_preboost_levels_7,
++    mist_preboost_levels_8
++};
++// ********************* 宏定义 *********************
++// 条件调试打印宏
++#define mist_print(level, fmt, ...) \
++    do { \
++        if (level <= mist_debug_level) { \
++            printk(KERN_##level "MIST: %s: " fmt, __func__, ##__VA_ARGS__); \
++        } \
++    } while (0)
++
++// 简化版调试宏
++#define mist_err(fmt, ...)   mist_print(ERR, fmt, ##__VA_ARGS__)
++#define mist_warn(fmt, ...)  mist_print(WARNING, fmt, ##__VA_ARGS__)
++#define mist_info(fmt, ...)  mist_print(INFO, fmt, ##__VA_ARGS__)
++#define mist_dbg(fmt, ...)   mist_print(DEBUG, fmt, ##__VA_ARGS__)
++
++// 设备状态操作宏
++#define mist_set_flag(dev, flag)   set_bit(flag, &(dev)->status_flags)
++#define mist_clear_flag(dev, flag) clear_bit(flag, &(dev)->status_flags)
++#define mist_test_flag(dev, flag)  test_bit(flag, &(dev)->status_flags)
++
++// ********************* 数据结构 *********************
++// 设备状态结构
++struct mist_status {
++    atomic_t usage_count;        // 使用计数
++    unsigned long status_flags;  // 状态标志位
++    u32 last_error;              // 最后错误代码
++    u64 bytes_processed;         // 已处理字节数
++};
++
++// 设备核心结构
++struct mist_device {
++    struct cdev mist_cdev;            // 字符设备结构
++    struct device *sysfs_dev;    // sysfs设备
++    char data_buf[MIST_DATA_BUF_SIZE]; // 数据缓冲区
++    struct mist_status status;   // 设备状态
++    wait_queue_head_t wait_queue;// 等待队列
++    struct mutex io_mutex;       // I/O互斥锁
++};
++
++// ********************* 模块参数声明 *********************
++extern int mist_debug_level;
++extern char *mist_target_ip;
++extern int mist_timeout_ms;
++int current_boost_level;
++int current_GPU_load_level;
++int current_preboost_level;
++int current_fb_boost_level;
++int current_gpu_boost_level;
++int current_gpu_other_boost_level;
++// 参数权限定义
++#define PARAM_RO 0444
++#define PARAM_RW 0644
++
++int mist_register_device(void);
++void mist_unregister_device(void);
++#endif
++// END Performance_TurboSched
+\ No newline at end of file
+diff --git a/drivers/mihw/include/mi_module.h b/drivers/mihw/include/mi_module.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/mihw/include/mi_module.h
+@@ -0,0 +1,192 @@
++// MIUI ADD: Performance_TurboSched
++#ifndef MI_MODULE_H
++#define MI_MODULE_H
++#include <linux/mi_sched.h>
++#include <linux/stop_machine.h>
++#include "../../android/binder_internal.h"
++// #include "../../../kernel/sched/walt/walt.h"
++
++typedef void (*mi_walt_get_indicies)(struct task_struct *, int *, int *, int, bool *, bool *);
++#define MAX_TRACE_MIG 2
++typedef void (*mi_update_global_period_f)(unsigned int);
++typedef void (*mi_find_energy_efficient_cpu) (struct task_struct *, bool *);
++typedef void (*update_task_load_hook)(struct task_struct *tsk, int cpu, int flag,
++		u64 wallclock, u64 delta);
++typedef void (*mi_enqueue_task_fair) (struct rq *, struct task_struct *, int);
++typedef void (*mi_dequeue_task_fair) (struct rq *, struct task_struct *, int);
++typedef void (*update_perflock_freq) (int cluster, int freq);
++typedef int* (*get_perflock_last_freqs) (void);
++typedef void (*oem_corectl_hook_f)(unsigned int cid, unsigned int val);
++typedef void (*game_binder_f)(struct binder_transaction *, struct task_struct *);
++typedef void (*game_enqueue_f)(struct task_struct *, struct rq *);
++typedef bool (*task_detect_f)(struct task_struct *);
++typedef int  (*mi_sched_detect_f)(void);
++typedef unsigned int (*walt_window_update_f)(int);
++typedef void (*mi_try_to_wake_up) (void *nouse, struct task_struct *task);
++typedef bool (*mi_lb_detect_f) (struct task_struct *, int, int, int);
++typedef void (*task_group_change_update_f) (void);
++typedef void (*mi_update_fravg_hooks)(struct task_struct *, struct rq *, u32, u64, u64, int);
++typedef void (*mi_update_group_nr_hooks)(struct task_struct *, int, int);
++typedef void (*mi_enqueue_entity_f) (struct rq *, struct task_struct *);
++typedef void (*mi_migrate_fload_f)(bool, struct task_struct *, int, bool, bool);
++typedef void (*mi_run_frequpdate_f)(struct rq *, int);
++typedef void (*mi_migarte_fix_fld_f)(struct rq *);
++
++#define DEFINE_HOOK(name, return_type, ...) \
++    typedef return_type (*oem_##name##_f)(__VA_ARGS__); \
++    static oem_##name##_f game_##name##_hook = NULL; \
++    void register_game_##name##_hook(oem_##name##_f f) { \
++        if (likely(f)) { \
++            game_##name##_hook = f; \
++        } \
++    } \
++    EXPORT_SYMBOL_GPL(register_game_##name##_hook); \
++    void unregister_game_##name##_hook(void) { \
++        game_##name##_hook = NULL; \
++    } \
++    EXPORT_SYMBOL_GPL(unregister_game_##name##_hook)
++
++#define EXTEND_HOOK(name, return_type, ...) \
++    typedef return_type (*oem_##name##_f)(__VA_ARGS__); \
++    extern void register_game_##name##_hook(oem_##name##_f f); \
++    extern void unregister_game_##name##_hook(void)
++
++enum FRAME_LOAD_TYPE {
++	FREQ_CPU_LOAD,
++	FREQ_GAME_LOAD,
++	FREQ_STASK_LOAD,
++	FREQ_VIP_LOAD,
++	FREQ_RENDER_LOAD,
++	FREQ_LOAD_ITEMS,
++};
++
++struct cpu_layered_task {
++	unsigned int vip_nr_running;
++	unsigned int sys_nr_running;
++
++	u64 rt_cumulative_runnable_avg_scaled;
++	u64 rt_pred_demands_sum_scaled;
++
++	u64 vip_cumulative_runnable_avg_scaled;
++	u64 vip_pred_demands_sum_scaled;
++
++	u64 sys_cumulative_runnable_avg_scaled;
++	u64 sys_pred_demands_sum_scaled;
++
++	u64 raw_cumulative_runnable_avg_scaled;
++	u64 raw_pred_demands_sum_scaled;
++};
++
++struct load_subs {
++	u64 fs;
++	u64 subs;
++	u64 nt_subs;
++};
++
++struct mi_rq {
++	u64     prev_frame_load[FREQ_LOAD_ITEMS];
++	u64     cur_frame_load[FREQ_LOAD_ITEMS];
++	u64     nt_prev_frame_load[FREQ_LOAD_ITEMS];
++	u64     nt_cur_frame_load[FREQ_LOAD_ITEMS];
++	u64	frame_start_group;
++	u64	frame_start;
++	u64	frame_load_last_update;
++	u64	prev_frame_exec;
++	u64	cur_frame_exec;
++	u64	nt_prev_frame_exec;
++	u64	nt_cur_frame_exec;
++	u64	grp_prev_frame_exec;
++	u64	grp_cur_frame_exec;
++	struct load_subs ls[MAX_TRACE_MIG];
++	struct rb_root_cached vip_tasks;
++	struct cpu_layered_task layered;
++	struct list_head vip_tasks_list;
++	// for low latency task but not vip
++	spinlock_t low_lt_lock;
++	struct list_head low_lt_list;
++};
++
++enum MI_SCHED_MOD{
++	GRP_FRAME,
++	GT_TASK,
++	METIS_TASK,
++	MI_SCHED_TYPE,
++};
++
++enum BOOST_POLICY
++{
++	NO_MIGT = 0,
++	MIGT_1_0,
++	MIGT_2_0,
++	MIGT_3_0,
++};
++
++enum LAYERED_LOAD_CMD {
++	LAYERED_LOAD_DEC = -1,
++	LAYERED_LOAD_UPDATE,
++	LAYERED_LOAD_INC
++};
++
++struct enqueue_task_fair_hooks {
++	mi_enqueue_task_fair f;
++};
++
++struct dequeue_task_fair_hooks {
++	mi_dequeue_task_fair f;
++};
++
++struct find_energy_cpu_hooks {
++	mi_find_energy_efficient_cpu f;
++};
++
++struct walt_get_indicies_hooks {
++	mi_walt_get_indicies f;
++};
++
++struct sched_load_update_hooks {
++	update_task_load_hook f;
++};
++
++struct mi_try_to_wake_up_hooks {
++	mi_try_to_wake_up f;
++};
++
++struct  metis_choose_cpu_args {
++	unsigned long min_task_util;
++	cpumask_t *skip_cpumask;
++	cpumask_t *start_clus_cpumask;
++	cpumask_t *render_clus_cpumask;
++	cpumask_t *cpu_halt_cpumask;
++	int order_index;
++	int end_index;
++};
++
++static inline void init_gt_task(struct mi_task_struct *tsk)
++{
++	int i;
++	struct gt_task *gt_tsk = &tsk->migt;
++	gt_tsk->migt_count  = 0;
++	gt_tsk->prev_sum    = 0;
++	gt_tsk->max_exec    = 0;
++	gt_tsk->fps_exec    = 0;
++	gt_tsk->fps_mexec   = 0;
++	gt_tsk->flag        = MIGT_NORMAL_TASK;
++	gt_tsk->run_times   = 0;
++	gt_tsk->wake_render = 0;
++	gt_tsk->boost_end   = 0;
++	gt_tsk->cur_window = 0;
++	gt_tsk->prev_window = 0;
++	gt_tsk->wake_ts = 0;
++	gt_tsk->lock_start_time = 0;
++	gt_tsk->wake_count = 0;
++
++	for (i = 0; i < NUM_MIGT_BUCKETS; i++) {
++		gt_tsk->bucket[i] = 0;
++#ifdef VTASK_BOOST_DEBUG
++		gt_tsk->boostat[i] = 0;
++#endif
++	}
++}
++
++#endif
++// END Performance_TurboSched
+diff --git a/drivers/mihw/include/mqos_sched.h b/drivers/mihw/include/mqos_sched.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/mihw/include/mqos_sched.h
+@@ -0,0 +1,61 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copyright (C) 2022-2024, X-Ring technologies Inc., All rights reserved.
++ */
++
++#ifndef _LINUX_XR_SCHED_H
++#define _LINUX_XR_SCHED_H
++
++#include <linux/version.h>
++#include <linux/sched/cputime.h>
++#include <linux/types.h>
++#include <linux/mutex.h>
++#include "../../../kernel/sched/sched.h"
++#include "qos_inherit.h"
++#include "qos_sched.h"
++#include <linux/sched/walt.h>
++
++/*
++* sm8850 mqos_task_struct pointer saved in android_vendor_data1[0] of task_struct
++*/
++struct mqos_task_struct {
++#if IS_ENABLED(CONFIG_MQOS_INHERIT)
++	/*
++	 * This flag indicate this vip task is
++	 * waiting a mutex or a rwsem
++	 */
++	u8 blocked;
++	struct qi_struct qi;
++#endif
++#if IS_ENABLED(CONFIG_MQOS_SCHED)
++	struct qs_struct qs;
++#endif
++	/* Reserved for other modules */
++};
++
++#define xrts_to_ts(xrts) ({ \
++		void *__mptr = (void *)(xrts); \
++		((struct task_struct *)(__mptr - \
++			offsetof(struct task_struct, android_vendor_data1))); })
++
++static inline struct mi_mutex *mutex_to_mi(struct mutex *lock)
++{
++	return (struct mi_mutex *)(lock->android_oem_data1);
++}
++
++static inline struct mqos_task_struct *get_mqos_task(struct task_struct *task)
++{
++	return (struct mqos_task_struct *)(task->android_vendor_data1[0]);
++}
++
++// qi_utils.c
++extern struct mqos_task_struct *get_alloc_mqos_task(struct task_struct *task);
++// qi.c
++extern void qos_set_mi_vip_task(struct task_struct *tsk, unsigned long mask);
++extern void qos_restore_mi_vip_task(struct task_struct *tsk, unsigned long mask);
++extern bool qos_is_mi_vip_task(struct task_struct *tsk, unsigned long mask);
++
++typedef bool (*qos_cold_start_task)(struct task_struct * task);
++extern void register_qos_cold_start_task(qos_cold_start_task func);
++
++#endif /* _LINUX_XR_SCHED_H */
+diff --git a/drivers/mihw/include/perf_actuator.h b/drivers/mihw/include/perf_actuator.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/mihw/include/perf_actuator.h
+@@ -0,0 +1,68 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Copyright (c) 2023-2023 Xiaomi Technologies Co., Ltd.
++ */
++
++#ifndef __PERF_ACTUATOR_H__
++#define __PERF_ACTUATOR_H__
++
++#define PERF_ACTUATOR_MAGIC 'x'
++#define PERF_R_CMD(idx, struct)  _IOR(PERF_ACTUATOR_MAGIC, idx, struct)
++#define PERF_W_CMD(idx, struct)  _IOW(PERF_ACTUATOR_MAGIC, idx, struct)
++#define PERF_RW_CMD(idx, struct)  _IOWR(PERF_ACTUATOR_MAGIC, idx, struct)
++
++typedef int (*PERF_ACTUATOR_FUNC) (void __user *uarg);
++
++enum {
++	GET_SCHED_STAT = 1,
++	SET_TASK_RTG,
++	SET_RTG_CPUS,
++	SET_RTG_UTIL,
++	SET_RTG_LOCKFREQ = 5,
++	SET_RTG_ROLLOVER,
++	CLR_RTG,
++	START_RT_TRACKER,
++	STOP_RT_TRACKER,
++	GET_RT_INFO = 10,
++	GET_DDR_FLUX,
++	SET_PRIOR_AFFINITY,
++	GET_GPU_FENCE,
++	GET_GPU_COUNTER,
++	SET_GPU_CORENUM = 15,
++	GET_CPU_UTIL,
++	GET_DEV_CAP = 24,
++	SET_SCHED_PRIO,
++	SET_TRANS_RULE,
++
++	/* ADD BELOW */
++	SET_PID_QOS,
++	GET_PID_QOS,
++	GET_TID_QOS,
++
++	SET_VIP_PRIO = 30,
++	SET_RTG_ED_TASK,
++
++	GET_DDR_VOTE_DEV,
++	GET_REGULATE_RES,
++	GET_DISCOUNT_COEF,
++	SET_PERI_RATE = 35,
++	SET_VIP_WAIT_THRES,
++	GET_MQOS_ENABLED = 64,
++	PERF_ACTUATOR_MAX_NR,
++};
++
++#if IS_ENABLED(CONFIG_MQOS_PERF_ACTUATOR)
++extern int register_perf_actuator(unsigned int cmd, PERF_ACTUATOR_FUNC func);
++extern int unregister_perf_actuator(unsigned int cmd);
++#else
++static inline int register_perf_actuator(unsigned int cmd, PERF_ACTUATOR_FUNC func)
++{
++	return 0;
++}
++static inline int unregister_perf_actuator(unsigned int cmd)
++{
++	return 0;
++}
++#endif
++
++#endif /*__PERF_ACTUATOR_H__*/
+diff --git a/drivers/mihw/include/qos_inherit.h b/drivers/mihw/include/qos_inherit.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/mihw/include/qos_inherit.h
+@@ -0,0 +1,140 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Copyright (c) 2024-2024 Xiaomi Technologies Co., Ltd.
++ */
++#ifndef __QIS_QOS_H__
++#define __QIS_QOS_H__
++
++#include <linux/notifier.h>
++#include <linux/sched.h>
++#include <linux/types.h>
++
++/* qos feature types */
++enum {
++	QOS_BINDER,
++	QOS_MUTEX,
++	QOS_RWSEM,
++	QOS_PERCPU_RWSEM,
++	QOS_FUTEX,
++	QOS_TYPE_NUM,
++	QOS_TYPE_FIRST = QOS_BINDER,
++};
++
++/* qos feature policy enum */
++enum {
++	QI_ENABLE,
++	QI_BINDER,
++	QI_MUTEX_JUMP,
++	QI_MUTEX_INHERIT,
++	QI_RWSEM_JUMP,
++	QI_RWSEM_INHERIT,
++	QI_PERCPU_RWSEM_JUMP,
++	QI_PERCPU_RWSEM_INHERIT,
++	QI_FUTEX_INHERIT,
++	QI_LOCK_OPT,
++	QI_MAX
++};
++
++/* qos level types */
++enum {
++	QOS_LOW,
++	QOS_NORMAL,
++	QOS_HIGH,
++	QOS_CRITICAL,
++	QOS_NUM,
++	QOS_FIRST = QOS_LOW,
++};
++
++/* set or inherit qos event types */
++enum qievent_notif_type {
++	QIEVENT_QOS_SET = 1,
++	QIEVENT_QOS_UNSET,
++	QIEVENT_QOS_INHERIT,
++	QIEVENT_QOS_UNINHERIT,
++	QIEVENT_QOS_CORRECT,
++};
++
++union qos_union {
++	u32 qos;
++	struct {
++		u32 qos_lvl : 4;
++		u32 sched_opt : 1;
++		u32 vip_sched_qos : 3;
++		u32 reserved : 24;
++	} bits;
++};
++
++struct qievent_struct {
++	struct task_struct *from;
++	struct task_struct *to;
++	union qos_union from_qos;
++	union qos_union to_qos;
++};
++
++/**
++ * lock_or_binder saves the lock or binder pointer that blocked qos task.
++ */
++struct inherit_list {
++	struct list_head list;
++	spinlock_t lock;
++	void *lock_or_binder;
++};
++
++/**
++ * qi_struct is the key structure for each task to inherit QoS tags,
++ * where the inherit array stores data of each inheritance event.
++ */
++struct qi_struct {
++	spinlock_t lock;
++	atomic_t flag;
++	atomic_t static_qos;
++	atomic_t dyn_qos;
++	atomic_t proc_static_qos;
++	pid_t futex_owner;
++	unsigned long timeout;
++	struct inherit_list inherit[QOS_TYPE_NUM];
++	u64 opt_spin_start_time;
++	void *mutex_or_rwsem;
++};
++
++/*
++* 0-31bits of binder_tranaction's vendor_data used by
++* qos_binder in qi_binder.c.
++* 32-59bits of binder_tranaction's vendor_data used by
++* binder_prio in binder_prio.c.
++* 60-63bits of binder_tranaction's vendor_data used by
++* walt_task_struct->boost.
++*/
++struct mqos_binder_transaction {
++	pid_t pid;
++	u32 binder_prio : 28;
++	u32 walt_boost : 4;
++};
++
++/*
++* get futex owner tid from uaddr2
++*/
++#define FUTEX_ID_BITS 16
++#define FUTEX_PID_BITS 16
++#define FUTEX_PID_MASK (((1 << FUTEX_PID_BITS) - 1) << FUTEX_ID_BITS)
++#define FUTEX_PID_OFFSET FUTEX_ID_BITS
++#define FUTEX_PID_VALUE(v) (((v) & FUTEX_PID_MASK) >> FUTEX_PID_OFFSET)
++
++struct mqos_rwsem_struct {
++	u64 writing_finish_flag : 1;
++	u64 reserve : 63;
++};
++
++int qi_intf_set_qos(void __user *uarg);
++int qi_intf_get_qos_by_tid(void __user *uarg);
++int qi_intf_get_qos_by_pid(void __user *uarg);
++void qi_intf_schedinfo_update(struct qievent_struct *data);
++void qi_intf_schedinfo_reset(struct qievent_struct *data);
++int register_qievent_notifier(struct notifier_block *nb);
++int unregister_qievent_notifier(struct notifier_block *nb);
++bool is_qos_task(struct task_struct *task);
++int get_proc_static_qos_lvl(struct task_struct *task);
++u32 get_qos_lvl(struct task_struct *task);
++bool is_qi_feat_enabled(u8 type);
++
++#endif
+diff --git a/drivers/mihw/include/qos_sched.h b/drivers/mihw/include/qos_sched.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/mihw/include/qos_sched.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Copyright (c) 2024-2024 Xiaomi Technologies Co., Ltd.
++ */
++#ifndef __QIS_QOS_SCHED_H__
++#define __QIS_QOS_SCHED_H__
++
++struct qs_struct {
++	u32 rt_sched : 1;
++	u32 rt_sched_reason : 2;
++	u32 vip_sched : 1;
++	u32 vip_sched_reason : 2;
++	u32 policy_backup : 8;
++	u32 speedlock_flag : 1;
++	u32 rtg_set_flag : 1;
++	u32 reserved : 16;
++#if IS_ENABLED(CONFIG_MQOS_QS_DEBUG)
++	unsigned long timeout;
++#endif
++};
++
++#endif
+diff --git a/drivers/mihw/dcvs_arbi/sched_entity_freq.h b/drivers/mihw/dcvs_arbi/sched_entity_freq.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/mihw/dcvs_arbi/sched_entity_freq.h
+@@ -0,0 +1,52 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Copyright (c) 2025, Xiaomi Inc. All rights reserved.
++ */
++
++#ifndef _SCHED_ENTITY_FREQ_H_
++#define _SCHED_ENTITY_FREQ_H_
++
++#include <linux/types.h>
++#include <linux/cpumask.h>
++
++/* 调度实体调频控制配置 */
++struct sched_entity_config {
++	/* CPU级别的run queue计数器阈值 */
++	unsigned int idle_threshold;		/* 单个CPU触发省电动作的阈值 */
++	unsigned int active_threshold;		/* 单个CPU退出省电动作的阈值 */
++	unsigned int cluster_idle_threshold;	/* Cluster触发省电的活跃CPU阈值 */
++	unsigned int cluster_active_threshold;	/* Cluster退出省电的活跃CPU阈值 */
++
++	/* 单任务运行参数 */
++	unsigned int single_task_timeout_ms;	/* 单任务运行超时时间(ms) - 已废弃，使用ns计时 */
++
++	/* 调频参数 */
++	unsigned int min_freq_khz;		/* 最低频率(kHz) */
++	unsigned int mid_freq_khz;		/* 中间频率(kHz) - 分级降频 */
++	unsigned int normal_freq_khz;		/* 正常频率(kHz) */
++	unsigned int fast_switch_delay_ms;	/* 快速切换延迟(ms) */
++
++	/* DDR频率联动参数 */
++	bool ddr_freq_sync;			/* 是否同步DDR频率 */
++	unsigned int ddr_min_freq_khz;		/* DDR最低频率(kHz) */
++
++	/* 功能控制 */
++	bool enable;				/* 功能使能 */
++};
++
++/* 外部接口函数 - 功能控制 */
++void sched_entity_freq_enable(bool enable);
++
++/* 外部接口函数 - 配置管理 */
++void sched_entity_freq_set_config(const struct sched_entity_config *cfg);
++void sched_entity_freq_get_config(struct sched_entity_config *cfg);
++
++/* 状态查询接口 */
++bool sched_entity_freq_is_power_save_mode(unsigned int cluster_id);
++unsigned int sched_entity_freq_get_runq_count(int cpu);
++
++/* Sysfs接口 - 内部使用 */
++int sched_entity_freq_sysfs_init(void);
++void sched_entity_freq_sysfs_exit(void);
++
++#endif /* _SCHED_ENTITY_FREQ_H_ */
+diff --git a/drivers/mihw/dcvs_arbi/sched_entity_freq_core.c b/drivers/mihw/dcvs_arbi/sched_entity_freq_core.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/mihw/dcvs_arbi/sched_entity_freq_core.c
+@@ -0,0 +1,911 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (c) 2025, Xiaomi Inc. All rights reserved.
++ *
++ * 基于调度实体的调频控制
++ * 通过监控run queue的入队/出队，实现快速响应的CPU频率调节
++ */
++
++#undef pr_fmt
++#define pr_fmt(fmt) "sched_entity_freq: " fmt
++
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/cpumask.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/workqueue.h>
++#include <linux/delay.h>
++#include <linux/cpufreq.h>
++#include <linux/cpuidle.h>
++#include <linux/sched.h>
++#include <linux/jiffies.h>
++#include <linux/ktime.h>
++#include <linux/topology.h>
++#include <linux/pm_qos.h>
++#include <linux/limits.h>
++#include <trace/hooks/sched.h>
++#include <trace/hooks/cpuidle.h>
++#include <soc/qcom/dcvs.h>
++#include <soc/qcom/pmu_lib.h>
++#include "../../../kernel/sched/sched.h"
++
++/* DDR频率联动函数声明 */
++static void update_ddr_freq(bool power_save);
++static bool all_clusters_power_save(void);
++
++#include "sched_entity_freq.h"
++
++/* 配置参数 */
++#define DEFAULT_IDLE_THRESHOLD		1		/* runq <= 2 进入省电 */
++#define DEFAULT_ACTIVE_THRESHOLD		2		/* runq >= 3 退出省电 */
++#define DEFAULT_CLUSTER_IDLE_THRESHOLD	0		/* 0=自动(CPU数/2)，sysfs写入非0值则覆盖 */
++#define DEFAULT_CLUSTER_ACTIVE_THRESHOLD	0		/* 0=自动(CPU数/2+1)，sysfs写入非0值则覆盖 */
++#define DEFAULT_SINGLE_TASK_TIMEOUT_NS	6000000ULL	/* 单任务运行6ms后快速恢复 */
++#define DEFAULT_FAST_SWITCH_DELAY_MS	5		/* 快速切换延迟(ms) */
++#define DEFAULT_MIN_FREQ_KHZ		100000		/* 最低频率100MHz */
++#define DEFAULT_MID_FREQ_KHZ		1000000		/* 中间频率~1GHz(分级降频) */
++#define DEFAULT_NORMAL_FREQ_KHZ		2000000		/* 正常频率2.0GHz */
++#define DEFAULT_DDR_MIN_FREQ_KHZ	100000		/* DDR最低频率100MHz */
++
++/* CPU电源状态 */
++enum cpu_power_state {
++	CPU_STATE_ACTIVE,
++	CPU_STATE_POWER_SAVE
++};
++
++/* CPU状态结构 */
++struct cpu_state {
++	int cpu_id;
++	unsigned int cluster_id;
++	int runq_counter;		/* run queue计数器 */
++	bool idle_mode;			/* 是否进入CPU idle */
++	bool skip;			/* 该CPU所属cluster不参与调频(<=2 CPUs) */
++	unsigned long last_active_time;	/* 最后活跃时间(jiffies) */
++	u64 single_task_start_ns;	/* 单任务开始时间(ns) */
++	enum cpu_power_state power_state;	/* CPU电源状态 */
++	unsigned int stable_count;	/* 连续无变化tick计数，用于降低稳定态检查频率 */
++};
++
++/* Cluster状态结构 */
++struct cluster_state {
++	unsigned int cluster_id;
++	cpumask_t cpumask;		/* Cluster包含的CPU */
++	unsigned int active_cpus;	/* 活跃CPU数量(非省电模式) */
++	bool power_save_mode;		/* 是否处于省电模式 */
++	unsigned int min_freq_khz;	/* Cluster最低频率 */
++	unsigned int max_freq_khz;	/* Cluster最高频率 */
++	unsigned int cur_freq_khz;	/* Cluster当前频率 */
++	bool pending_freq_change;	/* 是否有待处理的频率变更 */
++	unsigned int target_freq_khz;	/* 目标频率 */
++	unsigned int nr_cpus;		/* Cluster包含的CPU数量(缓存) */
++	unsigned int idle_threshold_2;	/* 分级降频第二档阈值(active_cpus<=此值时用mid_freq) */
++	struct freq_qos_request qos_max_req;  /* MAX频率约束 */
++	bool qos_initialized;		/* QoS是否已初始化 */
++	unsigned int saved_max_freq_khz;	/* 进入省电前保存的max freq */
++};
++
++/* 全局状态 */
++#define MAX_CPUS NR_CPUS
++#define MAX_CLUSTERS 8
++
++static struct cpu_state cpu_states[MAX_CPUS];
++static struct cluster_state cluster_states[MAX_CLUSTERS];
++static unsigned int num_clusters;
++static DEFINE_SPINLOCK(state_lock);
++
++/* sysfs是否手动覆盖了cluster阈值 */
++bool cluster_idle_threshold_override;
++bool cluster_active_threshold_override;
++
++/* 模块引用计数，用于防止模块卸载时hook回调访问已释放内存 */
++static atomic_t module_ref_count = ATOMIC_INIT(0);
++
++/* 工作队列 */
++static struct workqueue_struct *freq_workqueue;
++static struct work_struct cluster_freq_work;
++
++/* DDR调频投票器 */
++static struct {
++	bool registered;
++	char voter_name[32];
++	struct dcvs_freq min_vote;
++	struct dcvs_freq normal_vote;
++	struct dcvs_freq voted_freqs[1]; /* 用于qcom_dcvs_update_votes的数组 */
++	bool all_clusters_in_power_save;	/* 所有cluster是否都省电 */
++} ddr_voter;
++
++/* 配置参数 - 可通过sysfs运行时修改，不使用__read_mostly */
++struct sched_entity_config config = {
++	.idle_threshold = DEFAULT_IDLE_THRESHOLD,
++	.active_threshold = DEFAULT_ACTIVE_THRESHOLD,
++	.cluster_idle_threshold = DEFAULT_CLUSTER_IDLE_THRESHOLD,
++	.cluster_active_threshold = DEFAULT_CLUSTER_ACTIVE_THRESHOLD,
++	.fast_switch_delay_ms = DEFAULT_FAST_SWITCH_DELAY_MS,
++	.min_freq_khz = DEFAULT_MIN_FREQ_KHZ,
++	.mid_freq_khz = DEFAULT_MID_FREQ_KHZ,
++	.normal_freq_khz = DEFAULT_NORMAL_FREQ_KHZ,
++	.ddr_freq_sync = true,
++	.ddr_min_freq_khz = DEFAULT_DDR_MIN_FREQ_KHZ,
++	.enable = false,
++};
++
++/* 保护 config 结构体的 mutex - 用于 sysfs 写入路径 */
++DEFINE_MUTEX(config_mutex);
++
++/*
++ * 获取cluster降频阈值（active_cpus <= 该值时降频）
++ * sysfs写入过则用写入值，否则自动计算为 cluster CPU数 / 2
++ */
++static unsigned int get_cluster_idle_threshold(unsigned int cluster_id)
++{
++	if (cluster_idle_threshold_override && config.cluster_idle_threshold > 0)
++		return config.cluster_idle_threshold;
++	return cluster_states[cluster_id].nr_cpus / 2;
++}
++
++/*
++ * 获取cluster升频阈值（active_cpus >= 该值时升频）
++ * sysfs写入过则用写入值，否则自动计算为 cluster CPU数 / 2 + 1
++ */
++static unsigned int get_cluster_active_threshold(unsigned int cluster_id)
++{
++	if (cluster_active_threshold_override && config.cluster_active_threshold > 0)
++		return config.cluster_active_threshold;
++	return cluster_states[cluster_id].nr_cpus / 2 + 1;
++}
++
++/* Fast switch函数 - 立即设置CPU频率 */
++static void fast_switch_cluster_freq(int cluster_id, unsigned int freq_khz)
++{
++	struct cpufreq_policy *policy;
++	unsigned int cpu;
++
++	/* 获取cluster中的第一个CPU */
++	for_each_cpu(cpu, &cluster_states[cluster_id].cpumask) {
++		policy = cpufreq_cpu_get(cpu);
++		if (policy) {
++			/* 使用cpufreq_driver_fast_switch接口立即设置频率 */
++			if (policy->fast_switch_possible) {
++				unsigned int target_freq = freq_khz;
++				/*
++				 * cpufreq_driver_fast_switch 要求在抢占禁用的上下文中调用
++				 * 因为它可能直接操作硬件寄存器
++				 */
++				preempt_disable();
++				cpufreq_driver_fast_switch(policy, target_freq);
++				preempt_enable();
++			}
++			cpufreq_cpu_put(policy);
++			break; /* 只需要设置一个CPU，其他会自动跟随 */
++		}
++	}
++}
++
++/* 在每个 CPU 上读取 runqueue 状态 */
++static void read_runq_on_cpu(void *info)
++{
++	int cpu = smp_processor_id();
++	int *runq_counts = (int *)info;
++	struct rq *rq = this_rq();
++
++	/* 在本地 CPU 上安全读取，无需 rq->lock */
++	runq_counts[cpu] = rq->nr_running;
++}
++
++/* 扫描当前runqueue状态并初始化active_cpus计数器 */
++static void init_active_cpus_from_runqueues(void)
++{
++	int cpu;
++	unsigned long irqflags;
++	static int runq_counts[MAX_CPUS];
++
++	/* 使用 on_each_cpu 在每个 CPU 上安全地读取 runqueue 状态 */
++	on_each_cpu(read_runq_on_cpu, runq_counts, 1);
++
++	/* 在持有 state_lock 的情况下更新状态 */
++	spin_lock_irqsave(&state_lock, irqflags);
++
++	for_each_possible_cpu(cpu) {
++		unsigned int cluster_id = cpu_states[cpu].cluster_id;
++		int runq_count = runq_counts[cpu];
++
++		if (cluster_id >= num_clusters)
++			continue;
++
++		cpu_states[cpu].runq_counter = runq_count;
++
++		/* 如果runqueue有任务，标记CPU为active */
++		if (runq_count > 0) {
++			cpu_states[cpu].power_state = CPU_STATE_ACTIVE;
++			cluster_states[cluster_id].active_cpus++;
++		} else {
++			cpu_states[cpu].power_state = CPU_STATE_POWER_SAVE;
++		}
++
++		pr_debug("CPU %d (cluster %u): initial runq_count=%d\n",
++			 cpu, cluster_id, runq_count);
++	}
++
++	spin_unlock_irqrestore(&state_lock, irqflags);
++}
++
++/* 检测cluster拓扑 */
++static void detect_clusters(void)
++{
++	int cpu;
++	unsigned int cluster_id;
++
++	for_each_possible_cpu(cpu) {
++		cluster_id = topology_cluster_id(cpu);
++		if (cluster_id == (unsigned int)-1) {
++			/* Fallback to physical package ID if cluster ID not available */
++			cluster_id = topology_physical_package_id(cpu);
++		}
++
++		if (cluster_id >= MAX_CLUSTERS) {
++			pr_warn("Cluster ID %u exceeds maximum supported clusters\n", cluster_id);
++			continue;
++		}
++
++		if (cluster_id >= num_clusters)
++			num_clusters = cluster_id + 1;
++
++		cpumask_set_cpu(cpu, &cluster_states[cluster_id].cpumask);
++		cluster_states[cluster_id].cluster_id = cluster_id;
++
++		/* 初始化CPU状态 */
++		cpu_states[cpu].cpu_id = cpu;
++		cpu_states[cpu].cluster_id = cluster_id;
++		cpu_states[cpu].runq_counter = 0;
++		cpu_states[cpu].idle_mode = false;
++		cpu_states[cpu].last_active_time = jiffies;
++		cpu_states[cpu].single_task_start_ns = 0;
++		cpu_states[cpu].power_state = CPU_STATE_ACTIVE;
++		cpu_states[cpu].stable_count = 0;
++	}
++
++	/* 缓存每个cluster的CPU数量，并标记小cluster的CPU为skip */
++	for (cluster_id = 0; cluster_id < num_clusters; cluster_id++) {
++		unsigned int nr = cpumask_weight(&cluster_states[cluster_id].cpumask);
++		cluster_states[cluster_id].nr_cpus = nr;
++
++		if (nr <= 2) {
++			for_each_cpu(cpu, &cluster_states[cluster_id].cpumask)
++				cpu_states[cpu].skip = true;
++			pr_info("Cluster %u (%u CPUs): skipped\n", cluster_id, nr);
++		}
++	}
++
++	pr_info("Detected %u clusters with %d CPUs\n", num_clusters, num_possible_cpus());
++}
++
++/* 初始化cluster频率QoS约束 */
++static int init_cluster_qos(unsigned int cluster_id)
++{
++	struct cluster_state *cluster = &cluster_states[cluster_id];
++	int cpu, ret;
++	struct cpufreq_policy *policy;
++
++	/* 获取cluster中的第一个CPU的policy */
++	cpu = cpumask_first(&cluster->cpumask);
++	policy = cpufreq_cpu_get(cpu);
++	if (!policy) {
++		pr_err("Failed to get cpufreq policy for cluster %u cpu %d\n", cluster_id, cpu);
++		return -ENODEV;
++	}
++
++	/* 初始化freq_qos约束 */
++	ret = freq_qos_add_request(&policy->constraints, &cluster->qos_max_req,
++				   FREQ_QOS_MAX, FREQ_QOS_MAX_DEFAULT_VALUE);
++	cpufreq_cpu_put(policy);
++
++	if (ret < 0) {
++		pr_err("Failed to add freq_qos request for cluster %u: %d\n", cluster_id, ret);
++		return ret;
++	}
++
++	cluster->qos_initialized = true;
++	pr_debug("Cluster %u QoS initialized\n", cluster_id);
++	return 0;
++}
++
++/* 清理cluster频率QoS约束 */
++static void cleanup_cluster_qos(unsigned int cluster_id)
++{
++	struct cluster_state *cluster = &cluster_states[cluster_id];
++
++	if (cluster->qos_initialized) {
++		freq_qos_remove_request(&cluster->qos_max_req);
++		cluster->qos_initialized = false;
++		pr_debug("Cluster %u QoS cleaned up\n", cluster_id);
++	}
++}
++
++/* 设置cluster频率约束 - 必须在进程上下文(workqueue)中调用 */
++static int set_cluster_freq_constraint(unsigned int cluster_id, unsigned int freq_khz)
++{
++	struct cluster_state *cluster = &cluster_states[cluster_id];
++	int ret;
++
++	if (!cluster->qos_initialized) {
++		pr_warn("Cluster %u QoS not initialized\n", cluster_id);
++		return -EINVAL;
++	}
++
++	ret = freq_qos_update_request(&cluster->qos_max_req, freq_khz);
++	if (ret < 0) {
++		pr_err("Failed to update freq_qos for cluster %u: %d\n", cluster_id, ret);
++		return ret;
++	}
++
++	cluster->cur_freq_khz = freq_khz;
++	pr_debug("Cluster %u freq constraint set to %u kHz\n", cluster_id, freq_khz);
++	return 0;
++}
++
++/* 初始化cluster频率信息 */
++static void init_cluster_freq_info(void)
++{
++	unsigned int i;
++	int cpu;
++
++	for (i = 0; i < num_clusters; i++) {
++		cpu = cpumask_first(&cluster_states[i].cpumask);
++		if (cpu >= nr_cpu_ids)
++			continue;
++
++		/* 获取cluster的频率范围 */
++		cluster_states[i].min_freq_khz = config.min_freq_khz;
++		cluster_states[i].max_freq_khz = config.normal_freq_khz;
++		cluster_states[i].cur_freq_khz = config.normal_freq_khz;
++		cluster_states[i].active_cpus = 0;  /* 初始化为0，稍后根据实际状态设置 */
++		cluster_states[i].power_save_mode = false;
++		cluster_states[i].pending_freq_change = false;
++		cluster_states[i].target_freq_khz = config.normal_freq_khz;
++		cluster_states[i].qos_initialized = false;
++		cluster_states[i].saved_max_freq_khz = 0;
++		/* 分级降频第二档阈值：active_cpus <= nr_cpus*3/4 时用 mid_freq */
++		cluster_states[i].idle_threshold_2 = cluster_states[i].nr_cpus * 3 / 4;
++	}
++}
++
++/*
++ * CPU电源状态转换 - 必须持有state_lock调用
++ * 统一管理active_cpus计数，防止漂移
++ */
++static void cpu_set_power_state_locked(int cpu, enum cpu_power_state new_state)
++{
++	struct cpu_state *state = &cpu_states[cpu];
++	struct cluster_state *cluster = &cluster_states[state->cluster_id];
++
++	if (state->power_state == new_state)
++		return;
++
++	/* 状态变化时重置稳定计数 */
++	cpu_states[cpu].stable_count = 0;
++
++	if (new_state == CPU_STATE_POWER_SAVE) {
++		if (cluster->active_cpus > 0)
++			cluster->active_cpus--;
++	} else {
++		cluster->active_cpus++;
++	}
++
++	state->power_state = new_state;
++}
++
++/*
++ * 读取cluster当前的scaling_max_freq - 必须在进程上下文中调用
++ */
++static unsigned int read_cluster_max_freq(unsigned int cluster_id)
++{
++	struct cpufreq_policy *policy;
++	unsigned int cpu, max_freq = 0;
++
++	cpu = cpumask_first(&cluster_states[cluster_id].cpumask);
++	policy = cpufreq_cpu_get(cpu);
++	if (policy) {
++		max_freq = policy->max;
++		cpufreq_cpu_put(policy);
++	}
++	return max_freq;
++}
++
++/*
++ * 统一的cluster频率变更工作处理函数 - 在进程上下文中执行
++ * 处理 freq_qos 约束更新和 DDR 频率联动
++ *
++ * 进入省电: 保存当前max_freq → 设QoS上限为min_freq
++ * 退出省电: 读当前max_freq，若仍为min_freq则恢复保存的值，否则保留
++ */
++static void cluster_freq_work_handler(struct work_struct *work)
++{
++	unsigned int i;
++	unsigned long flags;
++	bool ddr_power_save;
++
++	/* 处理各cluster的待处理频率变更 */
++	for (i = 0; i < num_clusters; i++) {
++		struct cluster_state *cluster = &cluster_states[i];
++		unsigned int target_freq;
++		unsigned int saved_freq;
++		bool do_update;
++		bool is_enter;
++
++		spin_lock_irqsave(&state_lock, flags);
++		do_update = cluster->pending_freq_change;
++		target_freq = cluster->target_freq_khz;
++		saved_freq = cluster->saved_max_freq_khz;
++		is_enter = (target_freq == config.min_freq_khz ||
++			    target_freq == config.mid_freq_khz);
++		cluster->pending_freq_change = false;
++		spin_unlock_irqrestore(&state_lock, flags);
++
++		if (!do_update)
++			continue;
++
++		if (is_enter) {
++			/* 进入省电: 保存当前max_freq，然后设QoS约束 */
++			unsigned int cur_max = read_cluster_max_freq(i);
++			if (cur_max > 0) {
++				spin_lock_irqsave(&state_lock, flags);
++				cluster->saved_max_freq_khz = cur_max;
++				spin_unlock_irqrestore(&state_lock, flags);
++			}
++			set_cluster_freq_constraint(i, target_freq);
++		} else {
++			/* 退出省电: 检查当前max_freq决定恢复策略 */
++			unsigned int cur_max = read_cluster_max_freq(i);
++			unsigned int restore_freq;
++
++			spin_lock_irqsave(&state_lock, flags);
++			if (cur_max == config.min_freq_khz && cluster->saved_max_freq_khz > 0) {
++				/* 仍是我们设的最低频，恢复原值 */
++				restore_freq = cluster->saved_max_freq_khz;
++			} else {
++				/* 别的模块已经改过了，保留当前值不动 */
++				restore_freq = 0;
++			}
++			cluster->saved_max_freq_khz = 0;
++			spin_unlock_irqrestore(&state_lock, flags);
++
++			if (restore_freq > 0)
++				set_cluster_freq_constraint(i, restore_freq);
++			else
++				set_cluster_freq_constraint(i, FREQ_QOS_MAX_DEFAULT_VALUE);
++		}
++	}
++
++	/* 检查并更新DDR频率 */
++	spin_lock_irqsave(&state_lock, flags);
++	ddr_power_save = all_clusters_power_save();
++	if (ddr_power_save != ddr_voter.all_clusters_in_power_save) {
++		ddr_voter.all_clusters_in_power_save = ddr_power_save;
++		spin_unlock_irqrestore(&state_lock, flags);
++		update_ddr_freq(ddr_power_save);
++	} else {
++		spin_unlock_irqrestore(&state_lock, flags);
++	}
++}
++
++/* 初始化DDR调频投票器 */
++static int init_ddr_voter(void)
++{
++	int ret;
++	u32 min_freq, max_freq;
++
++	if (!config.ddr_freq_sync)
++		return 0;
++
++	/* 获取DDR频率范围 */
++	ret = qcom_dcvs_hw_minmax_get(DCVS_DDR, &min_freq, &max_freq);
++	if (ret) {
++		pr_warn("Failed to get DDR frequency range, using defaults\n");
++		min_freq = config.ddr_min_freq_khz;
++		max_freq = min_freq * 10;
++	}
++
++	snprintf(ddr_voter.voter_name, sizeof(ddr_voter.voter_name), "sched_entity_freq");
++
++	ddr_voter.min_vote.hw_type = DCVS_DDR;
++	ddr_voter.min_vote.ib = min_freq;
++	ddr_voter.min_vote.ab = min_freq;
++
++	ddr_voter.normal_vote.hw_type = DCVS_DDR;
++	ddr_voter.normal_vote.ib = max_freq;
++	ddr_voter.normal_vote.ab = max_freq;
++
++	/* 初始化voted_freqs数组的hw_type */
++	ddr_voter.voted_freqs[0].hw_type = DCVS_DDR;
++
++	ret = qcom_dcvs_register_voter(ddr_voter.voter_name, DCVS_DDR, DCVS_FAST_PATH);
++	if (ret) {
++		pr_err("Failed to register DDR voter: %d\n", ret);
++		return ret;
++	}
++
++	ddr_voter.registered = true;
++	ddr_voter.all_clusters_in_power_save = false;
++	pr_info("DDR voter registered: min=%u, max=%u\n", min_freq, max_freq);
++	return 0;
++}
++
++/* 清理DDR调频投票器 */
++static void cleanup_ddr_voter(void)
++{
++	if (ddr_voter.registered) {
++		qcom_dcvs_unregister_voter(ddr_voter.voter_name, DCVS_DDR, DCVS_FAST_PATH);
++		ddr_voter.registered = false;
++		pr_info("DDR voter unregistered\n");
++	}
++}
++
++/* 更新DDR频率 - 在工作队列上下文中调用 */
++static void update_ddr_freq(bool power_save)
++{
++	if (!config.ddr_freq_sync || !ddr_voter.registered)
++		return;
++
++	if (power_save) {
++		/* 复制min_vote到voted_freqs数组 */
++		ddr_voter.voted_freqs[0] = ddr_voter.min_vote;
++		qcom_dcvs_update_votes(ddr_voter.voter_name, ddr_voter.voted_freqs, 0x1, DCVS_FAST_PATH);
++		pr_debug("DDR: set to minimum frequency %u\n", ddr_voter.min_vote.ib);
++	} else {
++		/* 复制normal_vote到voted_freqs数组 */
++		ddr_voter.voted_freqs[0] = ddr_voter.normal_vote;
++		qcom_dcvs_update_votes(ddr_voter.voter_name, ddr_voter.voted_freqs, 0x1, DCVS_FAST_PATH);
++		pr_debug("DDR: set to normal frequency %u\n", ddr_voter.normal_vote.ib);
++	}
++}
++
++/* 检查所有cluster是否都处于省电模式 */
++static bool all_clusters_power_save(void)
++{
++	unsigned int i;
++
++	for (i = 0; i < num_clusters; i++) {
++		if (!cluster_states[i].power_save_mode)
++			return false;
++	}
++	return true;
++}
++
++/* 调度器tick hook - 定期检查runqueue状态并快速响应 */
++static void sched_tick_hook(void *unused, struct rq *rq)
++{
++	int cpu = rq->cpu;
++	unsigned long irqflags;
++	int runq_count;
++	struct cpu_state *state;
++	struct cluster_state *cluster;
++	bool need_freq_update = false;
++	bool enter_power_save = false;
++	unsigned int saved_cluster_id = 0;
++	unsigned int saved_target_freq = 0;
++
++	/* 检查模块是否正在运行 */
++	if (atomic_read(&module_ref_count) == 0)
++		return;
++
++	if (cpu >= MAX_CPUS || !READ_ONCE(config.enable))
++		return;
++
++	/* 小cluster(<=2 CPUs)不参与调频控制 - 无锁快速跳过 */
++	if (cpu_states[cpu].skip)
++		return;
++
++	/* 获取当前runqueue的任务数量 */
++	runq_count = rq->nr_running;
++
++	/*
++	 * 无锁快速判断：runq未变化 且 不在单任务计时中 → 直接跳过
++	 * 用READ_ONCE避免编译器优化，不需要精确一致性（下次tick会再检查）
++	 */
++	if (READ_ONCE(cpu_states[cpu].runq_counter) == runq_count &&
++	    READ_ONCE(cpu_states[cpu].single_task_start_ns) == 0) {
++		/*
++		 * 方向二：稳定态降频跳过
++		 * 连续多次无变化后，每4个tick才检查一次，减少对CPU idle的干扰
++		 */
++		unsigned int sc = cpu_states[cpu].stable_count;
++		if (sc < 255)
++			cpu_states[cpu].stable_count = sc + 1;
++		if (sc > 8 && (runq_count & 3))
++			return;
++		return;
++	}
++	cpu_states[cpu].stable_count = 0;
++
++	spin_lock_irqsave(&state_lock, irqflags);
++	state = &cpu_states[cpu];
++	cluster = &cluster_states[state->cluster_id];
++
++	/* 更新runq计数器 */
++	state->runq_counter = runq_count;
++
++	/*
++	 * 单任务运行时间检测：仅当 runq==1 且 CPU处于省电模式时才调ktime
++	 * 避免在非省电状态或runq!=1时浪费ktime_get_ns开销
++	 */
++	if (runq_count == 1 && state->power_state == CPU_STATE_POWER_SAVE) {
++		if (state->single_task_start_ns == 0) {
++			/* 刚进入单任务状态，开始计时 */
++			state->single_task_start_ns = ktime_get_ns();
++		} else if (ktime_get_ns() - state->single_task_start_ns > DEFAULT_SINGLE_TASK_TIMEOUT_NS) {
++			/* 单任务运行超时，必须升频 */
++			cpu_set_power_state_locked(cpu, CPU_STATE_ACTIVE);
++			state->single_task_start_ns = 0;
++			goto check_cluster_exit;
++		}
++		goto out;
++	}
++
++	/* runq != 1 或非省电状态，清除单任务计时 */
++	state->single_task_start_ns = 0;
++
++	/* CPU状态转换 */
++	if (runq_count >= config.active_threshold &&
++	    state->power_state == CPU_STATE_POWER_SAVE) {
++		/* 升频：runq达到active阈值 */
++		cpu_set_power_state_locked(cpu, CPU_STATE_ACTIVE);
++		goto check_cluster_exit;
++	}
++
++	if (runq_count <= config.idle_threshold &&
++	    state->power_state == CPU_STATE_ACTIVE) {
++		/* 降频：runq低于idle阈值 */
++		cpu_set_power_state_locked(cpu, CPU_STATE_POWER_SAVE);
++
++		/*
++		 * 方向四：分级降频
++		 * active_cpus <= idle_threshold  → min_freq (最激进)
++		 * active_cpus <= idle_threshold_2 → mid_freq (温和)
++		 * 否则不降频
++		 */
++		if (!cluster->power_save_mode &&
++		    cluster->active_cpus <= get_cluster_idle_threshold(state->cluster_id)) {
++			cluster->power_save_mode = true;
++			cluster->pending_freq_change = true;
++			cluster->target_freq_khz = config.min_freq_khz;
++			saved_cluster_id = state->cluster_id;
++			saved_target_freq = config.min_freq_khz;
++			need_freq_update = true;
++			enter_power_save = true;
++		} else if (!cluster->power_save_mode &&
++			   cluster->active_cpus <= cluster->idle_threshold_2) {
++			/* 温和降频到 mid_freq，不标记 cluster 为 power_save */
++			cluster->pending_freq_change = true;
++			cluster->target_freq_khz = config.mid_freq_khz;
++			saved_cluster_id = state->cluster_id;
++			saved_target_freq = config.mid_freq_khz;
++			need_freq_update = true;
++			enter_power_save = true;
++		}
++	}
++	goto out;
++
++check_cluster_exit:
++	/* 统一的cluster退出省电检查（单任务超时和runq升频共用） */
++	if (cluster->power_save_mode &&
++	    cluster->active_cpus >= get_cluster_active_threshold(state->cluster_id)) {
++		cluster->power_save_mode = false;
++		cluster->pending_freq_change = true;
++		cluster->target_freq_khz = FREQ_QOS_MAX_DEFAULT_VALUE;
++		saved_cluster_id = state->cluster_id;
++		need_freq_update = true;
++	}
++
++out:
++	spin_unlock_irqrestore(&state_lock, irqflags);
++
++	if (need_freq_update) {
++		/* 降频路径: fast_switch立即生效 */
++		if (enter_power_save)
++			fast_switch_cluster_freq(saved_cluster_id, saved_target_freq);
++		/* QoS约束更新 + DDR联动通过workqueue在进程上下文中执行 */
++		queue_work(freq_workqueue, &cluster_freq_work);
++	}
++}
++
++
++/* 实现头文件声明的接口函数 */
++void sched_entity_freq_enable(bool enable)
++{
++	unsigned long flags;
++	unsigned int i;
++
++	/* 先获取 config_mutex 保护 config.enable */
++	mutex_lock(&config_mutex);
++	config.enable = enable;
++	mutex_unlock(&config_mutex);
++
++	spin_lock_irqsave(&state_lock, flags);
++
++	if (!enable) {
++		/* 关闭时必须解除所有 QoS 约束并重置状态 */
++		int cpu;
++
++		/* 重置所有 CPU 状态 */
++		for_each_possible_cpu(cpu) {
++			cpu_states[cpu].runq_counter = 0;
++			cpu_states[cpu].single_task_start_ns = 0;
++			cpu_states[cpu].power_state = CPU_STATE_ACTIVE;
++			cpu_states[cpu].stable_count = 0;
++		}
++
++		/* 重置所有 cluster 状态 */
++		for (i = 0; i < num_clusters; i++) {
++			cluster_states[i].power_save_mode = false;
++			cluster_states[i].pending_freq_change = true;
++			cluster_states[i].target_freq_khz = FREQ_QOS_MAX_DEFAULT_VALUE;
++			cluster_states[i].active_cpus = 0;
++			cluster_states[i].saved_max_freq_khz = 0;
++		}
++	}
++	spin_unlock_irqrestore(&state_lock, flags);
++
++	if (!enable) {
++		/* 先flush工作队列，确保没有pending的工作项 */
++		if (freq_workqueue)
++			flush_workqueue(freq_workqueue);
++
++		/* 锁外执行 QoS 更新 */
++		for (i = 0; i < num_clusters; i++) {
++			if (cluster_states[i].qos_initialized)
++				freq_qos_update_request(&cluster_states[i].qos_max_req,
++							FREQ_QOS_MAX_DEFAULT_VALUE);
++		}
++
++		/* 清除pending标志，需要持锁 */
++		spin_lock_irqsave(&state_lock, flags);
++		for (i = 0; i < num_clusters; i++)
++			cluster_states[i].pending_freq_change = false;
++		spin_unlock_irqrestore(&state_lock, flags);
++	} else {
++		/* 启用时重新初始化active_cpus */
++		init_active_cpus_from_runqueues();
++	}
++
++	pr_info("Feature %s\n", enable ? "enabled" : "disabled");
++}
++EXPORT_SYMBOL(sched_entity_freq_enable);
++
++bool sched_entity_freq_is_power_save_mode(unsigned int cluster_id)
++{
++	bool result = false;
++	unsigned long flags;
++
++	if (cluster_id < num_clusters) {
++		spin_lock_irqsave(&state_lock, flags);
++		result = cluster_states[cluster_id].power_save_mode;
++		spin_unlock_irqrestore(&state_lock, flags);
++	}
++
++	return result;
++}
++EXPORT_SYMBOL(sched_entity_freq_is_power_save_mode);
++
++unsigned int sched_entity_freq_get_runq_count(int cpu)
++{
++	unsigned int result = 0;
++	unsigned long flags;
++
++	if (cpu >= 0 && cpu < MAX_CPUS) {
++		spin_lock_irqsave(&state_lock, flags);
++		result = cpu_states[cpu].runq_counter;
++		spin_unlock_irqrestore(&state_lock, flags);
++	}
++
++	return result;
++}
++EXPORT_SYMBOL(sched_entity_freq_get_runq_count);
++
++/* 初始化函数 */
++static int __init sched_entity_freq_init(void)
++{
++	int ret;
++	unsigned int i;
++
++	pr_info("Initializing sched entity frequency control\n");
++
++	/* 检测cluster拓扑 */
++	detect_clusters();
++
++	/* 初始化cluster频率信息 */
++	init_cluster_freq_info();
++
++	/* 初始化cluster QoS约束 */
++	for (i = 0; i < num_clusters; i++) {
++		if (init_cluster_qos(i) < 0) {
++			pr_warn("Failed to initialize QoS for cluster %u\n", i);
++		}
++	}
++
++	/* 根据当前runqueue状态初始化active_cpus计数器 */
++	init_active_cpus_from_runqueues();
++
++	/* 初始化DDR调频投票器 */
++	ret = init_ddr_voter();
++	if (ret) {
++		pr_warn("Failed to initialize DDR voter: %d\n", ret);
++	}
++
++	/* 初始化工作队列 */
++	freq_workqueue = alloc_workqueue("sef_freq_wq", WQ_HIGHPRI, 0);
++	if (!freq_workqueue) {
++		ret = -ENOMEM;
++		goto err_cleanup;
++	}
++	INIT_WORK(&cluster_freq_work, cluster_freq_work_handler);
++
++	/* 初始化sysfs接口 */
++	ret = sched_entity_freq_sysfs_init();
++	if (ret) {
++		pr_warn("Failed to initialize sysfs interface: %d\n", ret);
++	}
++
++	/* 注册调度hooks */
++	ret = register_trace_android_vh_scheduler_tick(sched_tick_hook, NULL);
++	if (ret) {
++		pr_err("Failed to register scheduler tick hook: %d\n", ret);
++		goto err_cleanup;
++	}
++
++	/* 增加模块引用计数 */
++	atomic_inc(&module_ref_count);
++
++	pr_info("Sched entity frequency control initialized successfully\n");
++	return 0;
++err_cleanup:
++	if (freq_workqueue) {
++		destroy_workqueue(freq_workqueue);
++		freq_workqueue = NULL;
++	}
++	cleanup_ddr_voter();
++	sched_entity_freq_sysfs_exit();
++	return ret;
++}
++
++/* 退出函数 */
++static void __exit sched_entity_freq_exit(void)
++{
++	unsigned int i;
++
++	pr_info("Exiting sched entity frequency control\n");
++
++	/* 减少模块引用计数，防止hook回调访问已释放内存 */
++	atomic_dec(&module_ref_count);
++
++	/* 注销调度hooks */
++	unregister_trace_android_vh_scheduler_tick(sched_tick_hook, NULL);
++
++	/* 等待所有CPU退出hook，防止UAF */
++	tracepoint_synchronize_unregister();
++
++	/* 清理cluster QoS约束 */
++	for (i = 0; i < num_clusters; i++) {
++		cleanup_cluster_qos(i);
++	}
++
++	/* 清理DDR调频投票器 */
++	cleanup_ddr_voter();
++
++	/* 清理工作队列 */
++	if (freq_workqueue) {
++		flush_workqueue(freq_workqueue);
++		destroy_workqueue(freq_workqueue);
++		freq_workqueue = NULL;
++	}
++
++	/* 清理sysfs接口 */
++	sched_entity_freq_sysfs_exit();
++}
++
++module_init(sched_entity_freq_init);
++module_exit(sched_entity_freq_exit);
++
++MODULE_LICENSE("GPL v2");
++MODULE_DESCRIPTION("Sched Entity Frequency Control");
++MODULE_AUTHOR("Xiaomi Inc.");
+diff --git a/drivers/mihw/dcvs_arbi/sched_entity_freq_sysfs.c b/drivers/mihw/dcvs_arbi/sched_entity_freq_sysfs.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/mihw/dcvs_arbi/sched_entity_freq_sysfs.c
+@@ -0,0 +1,409 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Copyright (c) 2025, Xiaomi Inc. All rights reserved.
++ *
++ * 基于调度实体的调频控制 - Sysfs接口
++ */
++
++#undef pr_fmt
++#define pr_fmt(fmt) "sched_entity_freq: " fmt
++
++#include <linux/kernel.h>
++#include <linux/kobject.h>
++#include <linux/sysfs.h>
++#include <linux/slab.h>
++#include <linux/device.h>
++#include <linux/cpu.h>
++#include "sched_entity_freq.h"
++
++/* 配置变量 - 定义在sched_entity_freq_core.c中 */
++extern struct sched_entity_config config;
++extern bool cluster_idle_threshold_override;
++extern bool cluster_active_threshold_override;
++
++/* Sysfs属性显示函数 */
++static ssize_t enable_show(struct kobject *kobj, struct kobj_attribute *attr,
++			  char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(config.enable) ? 1 : 0);
++}
++
++/* Sysfs属性存储函数 */
++static ssize_t enable_store(struct kobject *kobj, struct kobj_attribute *attr,
++			   const char *buf, size_t count)
++{
++	int ret;
++	bool enable;
++
++	ret = kstrtobool(buf, &enable);
++	if (ret < 0)
++		return ret;
++
++	sched_entity_freq_enable(enable);
++
++	return count;
++}
++
++static ssize_t idle_threshold_show(struct kobject *kobj, struct kobj_attribute *attr,
++				   char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(config.idle_threshold));
++}
++
++static ssize_t idle_threshold_store(struct kobject *kobj, struct kobj_attribute *attr,
++				    const char *buf, size_t count)
++{
++	int ret;
++	unsigned int val;
++
++	ret = kstrtouint(buf, 10, &val);
++	if (ret < 0)
++		return ret;
++
++	WRITE_ONCE(config.idle_threshold, val);
++	pr_info("idle_threshold set to %u\n", val);
++
++	return count;
++}
++
++static ssize_t active_threshold_show(struct kobject *kobj, struct kobj_attribute *attr,
++				    char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(config.active_threshold));
++}
++
++static ssize_t active_threshold_store(struct kobject *kobj, struct kobj_attribute *attr,
++				     const char *buf, size_t count)
++{
++	int ret;
++	unsigned int val;
++
++	ret = kstrtouint(buf, 10, &val);
++	if (ret < 0)
++		return ret;
++
++	WRITE_ONCE(config.active_threshold, val);
++	pr_info("active_threshold set to %u\n", val);
++
++	return count;
++}
++
++static ssize_t cluster_idle_threshold_show(struct kobject *kobj, struct kobj_attribute *attr,
++					   char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(config.cluster_idle_threshold));
++}
++
++static ssize_t cluster_idle_threshold_store(struct kobject *kobj, struct kobj_attribute *attr,
++					    const char *buf, size_t count)
++{
++	int ret;
++	unsigned int val;
++
++	ret = kstrtouint(buf, 10, &val);
++	if (ret < 0)
++		return ret;
++
++	WRITE_ONCE(config.cluster_idle_threshold, val);
++	cluster_idle_threshold_override = true;
++	pr_info("cluster_idle_threshold set to %u (override)\n", val);
++
++	return count;
++}
++
++static ssize_t cluster_active_threshold_show(struct kobject *kobj, struct kobj_attribute *attr,
++					     char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(config.cluster_active_threshold));
++}
++
++static ssize_t cluster_active_threshold_store(struct kobject *kobj, struct kobj_attribute *attr,
++					      const char *buf, size_t count)
++{
++	int ret;
++	unsigned int val;
++
++	ret = kstrtouint(buf, 10, &val);
++	if (ret < 0)
++		return ret;
++
++	WRITE_ONCE(config.cluster_active_threshold, val);
++	cluster_active_threshold_override = true;
++	pr_info("cluster_active_threshold set to %u (override)\n", val);
++
++	return count;
++}
++
++static ssize_t single_task_timeout_show(struct kobject *kobj, struct kobj_attribute *attr,
++					char *buf)
++{
++	/* 单任务超时参数已废弃，使用固定的6ms纳秒计时 */
++	return scnprintf(buf, PAGE_SIZE, "%u (已废弃，使用固定的6ms纳秒计时)\n", READ_ONCE(config.single_task_timeout_ms));
++}
++
++static ssize_t single_task_timeout_store(struct kobject *kobj, struct kobj_attribute *attr,
++					 const char *buf, size_t count)
++{
++	int ret;
++	unsigned int val;
++
++	ret = kstrtouint(buf, 10, &val);
++	if (ret < 0)
++		return ret;
++
++	/* 单任务超时参数已废弃，使用固定的6ms纳秒计时 */
++	pr_info("single_task_timeout参数已废弃，使用固定的6ms纳秒计时\n");
++
++	return count;
++}
++
++static ssize_t min_freq_show(struct kobject *kobj, struct kobj_attribute *attr,
++			     char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(config.min_freq_khz));
++}
++
++static ssize_t min_freq_store(struct kobject *kobj, struct kobj_attribute *attr,
++			      const char *buf, size_t count)
++{
++	int ret;
++	unsigned int val;
++
++	ret = kstrtouint(buf, 10, &val);
++	if (ret < 0)
++		return ret;
++
++	WRITE_ONCE(config.min_freq_khz, val);
++	pr_info("min_freq set to %u kHz\n", val);
++
++	return count;
++}
++
++static ssize_t mid_freq_show(struct kobject *kobj, struct kobj_attribute *attr,
++			     char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(config.mid_freq_khz));
++}
++
++static ssize_t mid_freq_store(struct kobject *kobj, struct kobj_attribute *attr,
++			      const char *buf, size_t count)
++{
++	int ret;
++	unsigned int val;
++
++	ret = kstrtouint(buf, 10, &val);
++	if (ret < 0)
++		return ret;
++
++	WRITE_ONCE(config.mid_freq_khz, val);
++	pr_info("mid_freq set to %u kHz\n", val);
++
++	return count;
++}
++
++static ssize_t normal_freq_show(struct kobject *kobj, struct kobj_attribute *attr,
++				char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(config.normal_freq_khz));
++}
++
++static ssize_t normal_freq_store(struct kobject *kobj, struct kobj_attribute *attr,
++				 const char *buf, size_t count)
++{
++	int ret;
++	unsigned int val;
++
++	ret = kstrtouint(buf, 10, &val);
++	if (ret < 0)
++		return ret;
++
++	WRITE_ONCE(config.normal_freq_khz, val);
++	pr_info("normal_freq set to %u kHz\n", val);
++
++	return count;
++}
++
++static ssize_t fast_switch_delay_show(struct kobject *kobj, struct kobj_attribute *attr,
++				      char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(config.fast_switch_delay_ms));
++}
++
++static ssize_t fast_switch_delay_store(struct kobject *kobj, struct kobj_attribute *attr,
++				       const char *buf, size_t count)
++{
++	int ret;
++	unsigned int val;
++
++	ret = kstrtouint(buf, 10, &val);
++	if (ret < 0)
++		return ret;
++
++	WRITE_ONCE(config.fast_switch_delay_ms, val);
++	pr_info("fast_switch_delay set to %u ms\n", val);
++
++	return count;
++}
++
++static ssize_t ddr_freq_sync_show(struct kobject *kobj, struct kobj_attribute *attr,
++				  char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(config.ddr_freq_sync) ? 1 : 0);
++}
++
++static ssize_t ddr_freq_sync_store(struct kobject *kobj, struct kobj_attribute *attr,
++				   const char *buf, size_t count)
++{
++	int ret;
++	bool val;
++
++	ret = kstrtobool(buf, &val);
++	if (ret < 0)
++		return ret;
++
++	WRITE_ONCE(config.ddr_freq_sync, val);
++	pr_info("ddr_freq_sync set to %s\n", val ? "true" : "false");
++
++	return count;
++}
++
++static ssize_t ddr_min_freq_show(struct kobject *kobj, struct kobj_attribute *attr,
++				 char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(config.ddr_min_freq_khz));
++}
++
++static ssize_t ddr_min_freq_store(struct kobject *kobj, struct kobj_attribute *attr,
++				  const char *buf, size_t count)
++{
++	int ret;
++	unsigned int val;
++
++	ret = kstrtouint(buf, 10, &val);
++	if (ret < 0)
++		return ret;
++
++	WRITE_ONCE(config.ddr_min_freq_khz, val);
++	pr_info("ddr_min_freq set to %u kHz\n", val);
++
++	return count;
++}
++
++/* Sysfs属性定义 */
++static struct kobj_attribute enable_attr =
++	__ATTR(enable, 0664, enable_show, enable_store);
++
++static struct kobj_attribute idle_threshold_attr =
++	__ATTR(idle_threshold, 0664, idle_threshold_show, idle_threshold_store);
++
++static struct kobj_attribute active_threshold_attr =
++	__ATTR(active_threshold, 0664, active_threshold_show, active_threshold_store);
++
++static struct kobj_attribute cluster_idle_threshold_attr =
++	__ATTR(cluster_idle_threshold, 0664, cluster_idle_threshold_show, cluster_idle_threshold_store);
++
++static struct kobj_attribute cluster_active_threshold_attr =
++	__ATTR(cluster_active_threshold, 0664, cluster_active_threshold_show, cluster_active_threshold_store);
++
++static struct kobj_attribute single_task_timeout_attr =
++	__ATTR(single_task_timeout, 0664, single_task_timeout_show, single_task_timeout_store);
++
++static struct kobj_attribute min_freq_attr =
++	__ATTR(min_freq, 0664, min_freq_show, min_freq_store);
++
++static struct kobj_attribute mid_freq_attr =
++	__ATTR(mid_freq, 0664, mid_freq_show, mid_freq_store);
++
++static struct kobj_attribute normal_freq_attr =
++	__ATTR(normal_freq, 0664, normal_freq_show, normal_freq_store);
++
++static struct kobj_attribute fast_switch_delay_attr =
++	__ATTR(fast_switch_delay, 0664, fast_switch_delay_show, fast_switch_delay_store);
++
++static struct kobj_attribute ddr_freq_sync_attr =
++	__ATTR(ddr_freq_sync, 0664, ddr_freq_sync_show, ddr_freq_sync_store);
++
++static struct kobj_attribute ddr_min_freq_attr =
++	__ATTR(ddr_min_freq, 0664, ddr_min_freq_show, ddr_min_freq_store);
++
++static struct attribute *sched_entity_freq_attrs[] = {
++	&enable_attr.attr,
++	&idle_threshold_attr.attr,
++	&active_threshold_attr.attr,
++	&cluster_idle_threshold_attr.attr,
++	&cluster_active_threshold_attr.attr,
++	&single_task_timeout_attr.attr,
++	&min_freq_attr.attr,
++	&mid_freq_attr.attr,
++	&normal_freq_attr.attr,
++	&fast_switch_delay_attr.attr,
++	&ddr_freq_sync_attr.attr,
++	&ddr_min_freq_attr.attr,
++	NULL,
++};
++
++static struct attribute_group sched_entity_freq_attr_group = {
++	.attrs = sched_entity_freq_attrs,
++};
++
++static struct kobject *sched_entity_freq_kobj;
++static struct kobject *dcvs_arbi_kobj;
++
++/* 初始化sysfs接口 */
++int sched_entity_freq_sysfs_init(void)
++{
++	int ret;
++	struct device *cpu_dev;
++	struct kobject *cpu_kobj;
++
++	/* 获取 /sys/devices/system/cpu 对应的 kobject */
++	cpu_dev = get_cpu_device(0);
++	if (!cpu_dev) {
++		pr_err("Failed to get cpu device\n");
++		return -ENODEV;
++	}
++	cpu_kobj = cpu_dev->kobj.parent;
++
++	/* 创建 dcvs_arbi kobject */
++	dcvs_arbi_kobj = kobject_create_and_add("dcvs_arbi", cpu_kobj);
++	if (!dcvs_arbi_kobj) {
++		pr_err("Failed to create dcvs_arbi kobject\n");
++		return -ENOMEM;
++	}
++
++	sched_entity_freq_kobj = kobject_create_and_add("sched_entity_freq1", dcvs_arbi_kobj);
++	if (!sched_entity_freq_kobj) {
++		pr_err("Failed to create kobject\n");
++		kobject_put(dcvs_arbi_kobj);
++		dcvs_arbi_kobj = NULL;
++		return -ENOMEM;
++	}
++
++	ret = sysfs_create_group(sched_entity_freq_kobj, &sched_entity_freq_attr_group);
++	if (ret) {
++		pr_err("Failed to create sysfs group: %d\n", ret);
++		kobject_put(sched_entity_freq_kobj);
++		kobject_put(dcvs_arbi_kobj);
++		sched_entity_freq_kobj = NULL;
++		dcvs_arbi_kobj = NULL;
++		return ret;
++	}
++
++	pr_info("Sysfs interface initialized under /sys/devices/system/cpu/dcvs_arbi/sched_entity_freq\n");
++	return 0;
++}
++
++/* 清理sysfs接口 */
++void sched_entity_freq_sysfs_exit(void)
++{
++	if (sched_entity_freq_kobj) {
++		sysfs_remove_group(sched_entity_freq_kobj, &sched_entity_freq_attr_group);
++		kobject_put(sched_entity_freq_kobj);
++		sched_entity_freq_kobj = NULL;
++	}
++	if (dcvs_arbi_kobj) {
++		kobject_put(dcvs_arbi_kobj);
++		dcvs_arbi_kobj = NULL;
++	}
++	pr_info("Sysfs interface cleaned up\n");
++}
