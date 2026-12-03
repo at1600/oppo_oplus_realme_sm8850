@@ -549,6 +549,9 @@ jobs:
           echo "CONFIG_QTI_THERMAL_VENDOR_HOOK=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_QTI_DYNAMIC_HW_THERMAL_TRIP=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_QTI_THERMAL_LMH_STATS=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_MI_PERFMGR=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_MQOS_PERF_ACTUATOR=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_MQOS_WALT=y" >> ./common/arch/arm64/configs/gki_defconfig
           wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zdy_patch/0001-governor-walt.patch
           wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zdy_patch/0002-thermal-hw-trip-ddr.patch
           wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zdy_patch/0003-dcvs-lazy-ddr-ramp.patch
