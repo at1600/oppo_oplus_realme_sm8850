@@ -556,10 +556,12 @@ jobs:
           wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zdy_patch/0002-thermal-hw-trip-ddr.patch
           wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zdy_patch/0003-walt-canoe-power-profile.patch
           wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zdy_patch/0004-walt-canoe-pipeline-ceiling.patch
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zdy_patch/0005-boost-cgroup-matrix.patch
           patch -p1 -F 3 < 0001-bootargs-governor-walt.patch || true
           patch -p1 -F 3 < 0002-thermal-hw-trip-ddr.patch || true
           patch -p1 -F 3 < 0003-walt-canoe-power-profile.patch || true
           patch -p1 -F 3 < 0004-walt-canoe-pipeline-ceiling.patch || true
+          patch -p1 -F 3 < 0005-boost-cgroup-matrix.patch || true
 
           
       - name: 启用ADIOS IO调度器
