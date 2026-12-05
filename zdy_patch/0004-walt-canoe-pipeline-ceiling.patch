@@ -1,0 +1,34 @@
+diff --git a/kernel/sched/walt/smart_freq.c b/kernel/sched/walt/smart_freq.c
+index d5daba0..29a7f7e 100644
+--- a/kernel/sched/walt/smart_freq.c
++++ b/kernel/sched/walt/smart_freq.c
+@@ -822,6 +822,29 @@ void smart_freq_init(const char *name)
+ 				cluster->smart_freq_info->min_cycles = 7004160;
+ 			}
+ 		}
++
++		/*
++		 * SM8850 (CANOE): cap the per-reason frequency ceilings that the
++		 * frame pipeline reasons raise.  FREQ_QOS_MAX (~4.3GHz on prime and
++		 * ~3.37GHz on gold) is what a 60/90/120fps pipeline lifts the cap to
++		 * today; while gaming that ceiling is what actually gets reached.
++		 * Lowering it here keeps the peak in the efficient part of the V/f
++		 * curve without touching the steady-state ceiling.
++		 */
++		if (!strcmp(name, "CANOE") || !strcmp(name, "CANOEP") ||
++				!strcmp(name, "CANOEPSG")) {
++			for_each_sched_cluster(cluster) {
++				for (i = PIPELINE_60FPS_OR_LESSER_SMART_FREQ;
++				     i <= PIPELINE_120FPS_OR_GREATER_SMART_FREQ; i++) {
++					if (cluster->id == 0)
++						cluster->smart_freq_info->legacy_reason_config[i].freq_allowed
++							= 3100000;
++					else
++						cluster->smart_freq_info->legacy_reason_config[i].freq_allowed
++							= 3800000;
++				}
++			}
++		}
+ 	} else if (!strcmp(name, "MALABAR")) {
+ 		for_each_sched_cluster(cluster) {
+ 			if (cluster->id == 0) {
