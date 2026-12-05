@@ -1,0 +1,54 @@
+diff --git a/kernel/sched/walt/boost.c b/kernel/sched/walt/boost.c
+index b27278f..16ddd66 100644
+--- a/kernel/sched/walt/boost.c
++++ b/kernel/sched/walt/boost.c
+@@ -25,8 +25,9 @@ void walt_init_tg(struct task_group *tg)
+ 
+ 	wtg->colocate = false;
+ 	wtg->sched_boost_enable[NO_BOOST] = false;
+-	wtg->sched_boost_enable[FULL_THROTTLE_BOOST] = true;
+-	wtg->sched_boost_enable[CONSERVATIVE_BOOST] = false;
++	wtg->sched_boost_enable[FULL_THROTTLE_BOOST] = false;
++	wtg->sched_boost_enable[CONSERVATIVE_BOOST] =
++		soc_feat(SOC_ENABLE_CONSERVATIVE_BOOST_TOPAPP_BIT);
+ 	wtg->sched_boost_enable[RESTRAINED_BOOST] = false;
+ 	wtg->sched_boost_enable[STORAGE_BOOST] = true;
+ 	wtg->sched_boost_enable[BALANCE_BOOST] = false;
+@@ -39,12 +40,12 @@ void walt_init_topapp_tg(struct task_group *tg)
+ 
+ 	wtg->colocate = true;
+ 	wtg->sched_boost_enable[NO_BOOST] = false;
+-	wtg->sched_boost_enable[FULL_THROTTLE_BOOST] = true;
++	wtg->sched_boost_enable[FULL_THROTTLE_BOOST] = false;
+ 	wtg->sched_boost_enable[CONSERVATIVE_BOOST] =
+ 		soc_feat(SOC_ENABLE_CONSERVATIVE_BOOST_TOPAPP_BIT);
+ 	wtg->sched_boost_enable[RESTRAINED_BOOST] = false;
+ 	wtg->sched_boost_enable[STORAGE_BOOST] = true;
+-	wtg->sched_boost_enable[BALANCE_BOOST] = true;
++	wtg->sched_boost_enable[BALANCE_BOOST] = false;
+ 	wtg->group_type = ANDROID_CGROUP_TOPAPP;
+ }
+ 
+@@ -54,7 +55,7 @@ void walt_init_foreground_tg(struct task_group *tg)
+ 
+ 	wtg->colocate = false;
+ 	wtg->sched_boost_enable[NO_BOOST] = false;
+-	wtg->sched_boost_enable[FULL_THROTTLE_BOOST] = true;
++	wtg->sched_boost_enable[FULL_THROTTLE_BOOST] = false;
+ 	wtg->sched_boost_enable[CONSERVATIVE_BOOST] =
+ 		soc_feat(SOC_ENABLE_CONSERVATIVE_BOOST_FG_BIT);
+ 	wtg->sched_boost_enable[RESTRAINED_BOOST] = false;
+@@ -69,10 +70,10 @@ void walt_init_background_tg(struct task_group *tg)
+ 
+ 	wtg->colocate = false;
+ 	wtg->sched_boost_enable[NO_BOOST] = false;
+-	wtg->sched_boost_enable[FULL_THROTTLE_BOOST] = true;
++	wtg->sched_boost_enable[FULL_THROTTLE_BOOST] = false;
+ 	wtg->sched_boost_enable[CONSERVATIVE_BOOST] = false;
+-	wtg->sched_boost_enable[RESTRAINED_BOOST] = false;
+-	wtg->sched_boost_enable[STORAGE_BOOST] = true;
++	wtg->sched_boost_enable[RESTRAINED_BOOST] = true;
++	wtg->sched_boost_enable[STORAGE_BOOST] = false;
+ 	wtg->sched_boost_enable[BALANCE_BOOST] = false;
+ 	wtg->group_type = ANDROID_CGROUP_BACKGROUND;
+ }
