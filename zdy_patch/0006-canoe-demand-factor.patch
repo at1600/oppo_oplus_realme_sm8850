@@ -1,0 +1,13 @@
+diff --git a/kernel/sched/walt/walt_config.c b/kernel/sched/walt/walt_config.c
+index 988099a..c797824 100644
+--- a/kernel/sched/walt/walt_config.c
++++ b/kernel/sched/walt/walt_config.c
+@@ -216,6 +216,8 @@ void walt_config(void)
+ 				|| !strcmp(name, "CANOEPSG")) {
+ 			trailblazer_floor_freq[0] = 1400000;
+ 			sysctl_walt_features &= ~WALT_FEAT_TRAILBLAZER_BIT;
++			/* convert util -> freq a bit more conservatively */
++			demand_scaling_factor = 65;
+ 		}
+ 
+ 	} else if (!strcmp(name, "PINEAPPLE")) {

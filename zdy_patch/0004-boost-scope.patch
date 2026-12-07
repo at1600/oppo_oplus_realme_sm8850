@@ -1,0 +1,74 @@
+diff --git a/kernel/sched/walt/boost.c b/kernel/sched/walt/boost.c
+index b27278f..1446594 100644
+--- a/kernel/sched/walt/boost.c
++++ b/kernel/sched/walt/boost.c
+@@ -25,10 +25,10 @@ void walt_init_tg(struct task_group *tg)
+ 
+ 	wtg->colocate = false;
+ 	wtg->sched_boost_enable[NO_BOOST] = false;
+-	wtg->sched_boost_enable[FULL_THROTTLE_BOOST] = true;
++	wtg->sched_boost_enable[FULL_THROTTLE_BOOST] = false;
+ 	wtg->sched_boost_enable[CONSERVATIVE_BOOST] = false;
+ 	wtg->sched_boost_enable[RESTRAINED_BOOST] = false;
+-	wtg->sched_boost_enable[STORAGE_BOOST] = true;
++	wtg->sched_boost_enable[STORAGE_BOOST] = false;
+ 	wtg->sched_boost_enable[BALANCE_BOOST] = false;
+ 	wtg->group_type = ANDROID_CGROUP_OTHER;
+ }
+@@ -69,10 +69,10 @@ void walt_init_background_tg(struct task_group *tg)
+ 
+ 	wtg->colocate = false;
+ 	wtg->sched_boost_enable[NO_BOOST] = false;
+-	wtg->sched_boost_enable[FULL_THROTTLE_BOOST] = true;
++	wtg->sched_boost_enable[FULL_THROTTLE_BOOST] = false;
+ 	wtg->sched_boost_enable[CONSERVATIVE_BOOST] = false;
+ 	wtg->sched_boost_enable[RESTRAINED_BOOST] = false;
+-	wtg->sched_boost_enable[STORAGE_BOOST] = true;
++	wtg->sched_boost_enable[STORAGE_BOOST] = false;
+ 	wtg->sched_boost_enable[BALANCE_BOOST] = false;
+ 	wtg->group_type = ANDROID_CGROUP_BACKGROUND;
+ }
+@@ -348,6 +348,10 @@ done:
+ 
+ void walt_boost_init(void)
+ {
+-	/* force call the callbacks for default boost */
+-	sched_set_boost(FULL_THROTTLE_BOOST);
++	/*
++	 * Do not force FULL_THROTTLE_BOOST at boot: it turns on frequency
++	 * aggregation (freq aggr) and the FT placement path for every task
++	 * for the whole uptime, nobody in the kernel ever turns it off.
++	 * Leave boost at NO_BOOST; vendor/user space can still raise it.
++	 */
+ }
+diff --git a/kernel/sched/walt/walt.h b/kernel/sched/walt/walt.h
+index f2700b6..5dfe8f3 100644
+--- a/kernel/sched/walt/walt.h
++++ b/kernel/sched/walt/walt.h
+@@ -935,9 +935,10 @@ static inline bool task_sched_boost(struct task_struct *p)
+ 	bool sched_boost_enabled;
+ 	struct walt_task_group *wtg;
+ 
+-	/* optimization for FT boost, skip looking at tg */
+-	if (sched_boost_type == FULL_THROTTLE_BOOST)
+-		return true;
++	/*
++	 * No FT fast path: FULL_THROTTLE_BOOST also honors the per-cgroup
++	 * matrix so that only top-app/foreground take the FT placement path.
++	 */
+ 
+ 	rcu_read_lock();
+ 	css = task_css(p, cpu_cgrp_id);
+diff --git a/kernel/sched/walt/walt_cfs.c b/kernel/sched/walt/walt_cfs.c
+index 3fb57bb..801b675 100644
+--- a/kernel/sched/walt/walt_cfs.c
++++ b/kernel/sched/walt/walt_cfs.c
+@@ -246,7 +246,7 @@ static void walt_get_indicies(struct task_struct *p, int *order_index,
+ #ifdef CONFIG_METIS_WALT
+ 	if (is_full_throttle_boost() && !sched_boost_should_disable(p)) {
+ #else
+-	if (is_full_throttle_boost()) {
++	if (is_full_throttle_boost() && task_sched_boost(p)) {
+ #endif
+ 		*energy_eval_needed = false;
+ 		*order_index = num_sched_clusters - 1;

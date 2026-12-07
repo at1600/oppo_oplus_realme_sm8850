@@ -1,0 +1,47 @@
+diff --git a/kernel/sched/walt/walt.c b/kernel/sched/walt/walt.c
+index ae648cc..df34990 100644
+--- a/kernel/sched/walt/walt.c
++++ b/kernel/sched/walt/walt.c
+@@ -804,6 +804,15 @@ static u32 top_task_load(struct rq *rq)
+ unsigned long sched_user_hint_reset_time;
+ static bool is_cluster_hosting_top_app(struct walt_sched_cluster *cluster);
+ 
++/*
++ * sysctl_sched_user_hint is written by vendor perf HAL and can go up to
++ * sched_user_hint_max (1000), i.e. a 10x load scale. Combined with the
++ * is_suh_max() shortcut that used to pin the cluster to sched_ravg_window,
++ * a single write was enough to slam the cluster to fmax. Keep the hint,
++ * but never let it push the load past this percentage of the window.
++ */
++#define SUH_SOFT_CAP_PCT	85
++
+ static inline bool
+ should_apply_suh_freq_boost(struct walt_sched_cluster *cluster)
+ {
+@@ -835,14 +844,6 @@ static inline u64 freq_policy_load(struct rq *rq, unsigned int *reason,
+ 		goto out_max;
+ 	}
+ 
+-	if (should_apply_suh_freq_boost(cluster)) {
+-		if (is_suh_max()) {
+-			load = sched_ravg_window;
+-			*reason = CPUFREQ_REASON_SUH_BIT;
+-			goto out_max;
+-		}
+-	}
+-
+ 	if (sched_freq_aggr_en) {
+ 		load = wrq->prev_runnable_sum + aggr_grp_load;
+ 		*reason = CPUFREQ_REASON_FREQ_AGR_BIT;
+@@ -866,7 +867,11 @@ static inline u64 freq_policy_load(struct rq *rq, unsigned int *reason,
+ 	}
+ 
+ 	if (should_apply_suh_freq_boost(cluster)) {
++		u64 cap = div64_u64((u64)sched_ravg_window * SUH_SOFT_CAP_PCT, 100);
++
+ 		load = div64_u64(load * sysctl_sched_user_hint, (u64)100);
++		if (load > cap)
++			load = cap;
+ 		*reason = CPUFREQ_REASON_SUH_BIT;
+ 	}
+ 

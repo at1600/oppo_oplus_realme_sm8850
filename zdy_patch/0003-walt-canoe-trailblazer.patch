@@ -1,0 +1,25 @@
+diff --git a/kernel/sched/walt/walt_config.c b/kernel/sched/walt/walt_config.c
+index 96098ae..988099a 100644
+--- a/kernel/sched/walt/walt_config.c
++++ b/kernel/sched/walt/walt_config.c
+@@ -204,6 +204,20 @@ void walt_config(void)
+ 				|| !strcmp(name, "ALORP"))
+ 			soc_feat_set(SOC_ENABLE_LIMIT_PRIME_USAGE);
+ 
++		/*
++		 * CANOE: the shared block above puts a 2.5GHz floor on the gold
++		 * cluster whenever a trailblazer task is present, and enables
++		 * WALT_FEAT_TRAILBLAZER_BIT whose freq_policy_load() path pins
++		 * the cluster to sched_ravg_window (== max freq). That is the
++		 * "freq jumps to max for no reason" behaviour on this platform.
++		 * Lower the floor and drop the max-load shortcut.
++		 */
++		if (!strcmp(name, "CANOE") || !strcmp(name, "CANOEP")
++				|| !strcmp(name, "CANOEPSG")) {
++			trailblazer_floor_freq[0] = 1400000;
++			sysctl_walt_features &= ~WALT_FEAT_TRAILBLAZER_BIT;
++		}
++
+ 	} else if (!strcmp(name, "PINEAPPLE")) {
+ 		soc_feat_set(SOC_ENABLE_SILVER_RT_SPREAD_BIT);
+ 		soc_feat_set(SOC_ENABLE_BOOST_TO_NEXT_CLUSTER_BIT);
