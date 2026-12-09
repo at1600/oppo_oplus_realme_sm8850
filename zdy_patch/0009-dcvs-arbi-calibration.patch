@@ -1,0 +1,596 @@
+diff --git a/drivers/mihw/dcvs_arbi/sched_entity_freq.h b/drivers/mihw/dcvs_arbi/sched_entity_freq.h
+index ac0e4eb..9003c2e 100644
+--- a/drivers/mihw/dcvs_arbi/sched_entity_freq.h
++++ b/drivers/mihw/dcvs_arbi/sched_entity_freq.h
+@@ -30,6 +30,14 @@ struct sched_entity_config {
+ 	bool ddr_freq_sync;			/* 是否同步DDR频率 */
+ 	unsigned int ddr_min_freq_khz;		/* DDR最低频率(kHz) */
+ 
++	/* 阶梯放开参数：退出省电时先抬到 saved*pct/100，hold_ms 后再放开 */
++	unsigned int ramp_pct;			/* 第一档上限占比(0-100)，100=不阶梯(直接放开) */
++	unsigned int ramp_hold_ms;		/* 第一档保持时长(ms)，0=不阶梯 */
++
++	/* 稳态频率上限(0=不限制)，>2 核簇与 <=2 核簇分开配置 */
++	unsigned int big_cap_khz;		/* 大簇稳态上限(kHz) */
++	unsigned int prime_cap_khz;		/* 小簇(prime)稳态上限(kHz) */
++
+ 	/* 功能控制 */
+ 	bool enable;				/* 功能使能 */
+ };
+@@ -41,6 +49,9 @@ void sched_entity_freq_enable(bool enable);
+ void sched_entity_freq_set_config(const struct sched_entity_config *cfg);
+ void sched_entity_freq_get_config(struct sched_entity_config *cfg);
+ 
++/* 稳态上限刷新(改 big_cap/prime_cap 后调用，进程上下文) */
++void sched_entity_freq_refresh_caps(void);
++
+ /* 状态查询接口 */
+ bool sched_entity_freq_is_power_save_mode(unsigned int cluster_id);
+ unsigned int sched_entity_freq_get_runq_count(int cpu);
+diff --git a/drivers/mihw/dcvs_arbi/sched_entity_freq_core.c b/drivers/mihw/dcvs_arbi/sched_entity_freq_core.c
+index 589cde3..f4318e3 100644
+--- a/drivers/mihw/dcvs_arbi/sched_entity_freq_core.c
++++ b/drivers/mihw/dcvs_arbi/sched_entity_freq_core.c
+@@ -43,10 +43,12 @@ static bool all_clusters_power_save(void);
+ #define DEFAULT_CLUSTER_ACTIVE_THRESHOLD	0		/* 0=自动(CPU数/2+1)，sysfs写入非0值则覆盖 */
+ #define DEFAULT_SINGLE_TASK_TIMEOUT_NS	6000000ULL	/* 单任务运行6ms后快速恢复 */
+ #define DEFAULT_FAST_SWITCH_DELAY_MS	5		/* 快速切换延迟(ms) */
+-#define DEFAULT_MIN_FREQ_KHZ		100000		/* 最低频率100MHz */
+-#define DEFAULT_MID_FREQ_KHZ		1000000		/* 中间频率~1GHz(分级降频) */
++#define DEFAULT_MIN_FREQ_KHZ		548000		/* 最低频率=gold簇最低OPP 548MHz */
++#define DEFAULT_MID_FREQ_KHZ		1400000		/* 中间频率1.4GHz(分级降频) */
+ #define DEFAULT_NORMAL_FREQ_KHZ		2000000		/* 正常频率2.0GHz */
+ #define DEFAULT_DDR_MIN_FREQ_KHZ	100000		/* DDR最低频率100MHz */
++#define DEFAULT_RAMP_PCT		65		/* 退出省电先抬到原上限的65% */
++#define DEFAULT_RAMP_HOLD_MS		300		/* 第一档保持300ms后再放开 */
+ 
+ /* CPU电源状态 */
+ enum cpu_power_state {
+@@ -83,6 +85,11 @@ struct cluster_state {
+ 	struct freq_qos_request qos_max_req;  /* MAX频率约束 */
+ 	bool qos_initialized;		/* QoS是否已初始化 */
+ 	unsigned int saved_max_freq_khz;	/* 进入省电前保存的max freq */
++	unsigned int ceiling_freq_khz;		/* 稳态上限(kHz)，0=不限制 */
++	bool mid_mode;				/* 处于中间档(1.4GHz)限频状态 */
++	bool pending_release;			/* 待处理动作是"放开"而非"限频" */
++	bool ramp_active;			/* 阶梯第一档保持中 */
++	struct delayed_work ramp_work;		/* 阶梯放开定时器 */
+ };
+ 
+ /* 全局状态 */
+@@ -127,6 +134,10 @@ struct sched_entity_config config = {
+ 	.normal_freq_khz = DEFAULT_NORMAL_FREQ_KHZ,
+ 	.ddr_freq_sync = true,
+ 	.ddr_min_freq_khz = DEFAULT_DDR_MIN_FREQ_KHZ,
++	.ramp_pct = DEFAULT_RAMP_PCT,
++	.ramp_hold_ms = DEFAULT_RAMP_HOLD_MS,
++	.big_cap_khz = 0,
++	.prime_cap_khz = 0,
+ 	.enable = false,
+ };
+ 
+@@ -139,9 +150,20 @@ DEFINE_MUTEX(config_mutex);
+  */
+ static unsigned int get_cluster_idle_threshold(unsigned int cluster_id)
+ {
++	unsigned int nr = cluster_states[cluster_id].nr_cpus;
++
+ 	if (cluster_idle_threshold_override && config.cluster_idle_threshold > 0)
+ 		return config.cluster_idle_threshold;
+-	return cluster_states[cluster_id].nr_cpus / 2;
++
++	/*
++	 * 小簇(<=2 核)只在完全空闲时压到最低档：
++	 * 单线程跑在 prime 上（此时最低档是 1889MHz）不该被摁住
++	 */
++	if (nr <= 2)
++		return 0;
++
++	/* 大簇按 1/4 计数，6 核=1：连续多核忙时不再钉地板 */
++	return (nr / 4) ? (nr / 4) : 1;
+ }
+ 
+ /*
+@@ -150,9 +172,13 @@ static unsigned int get_cluster_idle_threshold(unsigned int cluster_id)
+  */
+ static unsigned int get_cluster_active_threshold(unsigned int cluster_id)
+ {
++	unsigned int nr = cluster_states[cluster_id].nr_cpus;
++
+ 	if (cluster_active_threshold_override && config.cluster_active_threshold > 0)
+ 		return config.cluster_active_threshold;
+-	return cluster_states[cluster_id].nr_cpus / 2 + 1;
++	if (nr <= 2)
++		return 1;
++	return nr / 2 + 1;
+ }
+ 
+ /* Fast switch函数 - 立即设置CPU频率 */
+@@ -270,10 +296,12 @@ static void detect_clusters(void)
+ 		unsigned int nr = cpumask_weight(&cluster_states[cluster_id].cpumask);
+ 		cluster_states[cluster_id].nr_cpus = nr;
+ 
+-		if (nr <= 2) {
++		if (nr <= 1) {
+ 			for_each_cpu(cpu, &cluster_states[cluster_id].cpumask)
+ 				cpu_states[cpu].skip = true;
+ 			pr_info("Cluster %u (%u CPUs): skipped\n", cluster_id, nr);
++		} else {
++			pr_info("Cluster %u (%u CPUs): governed\n", cluster_id, nr);
+ 		}
+ 	}
+ 
+@@ -344,6 +372,86 @@ static int set_cluster_freq_constraint(unsigned int cluster_id, unsigned int fre
+ 	return 0;
+ }
+ 
++/*
++ * 该簇的稳态上限：配置为 0 时返回 QOS 默认值(等于不限频)
++ */
++static unsigned int cluster_ceiling_freq(unsigned int cluster_id)
++{
++	unsigned int cap = cluster_states[cluster_id].ceiling_freq_khz;
++
++	return cap ? cap : FREQ_QOS_MAX_DEFAULT_VALUE;
++}
++
++/* 按簇大小取配置的稳态上限 */
++static unsigned int get_cluster_cap(unsigned int cluster_id)
++{
++	if (cluster_states[cluster_id].nr_cpus <= 2)
++		return READ_ONCE(config.prime_cap_khz);
++	return READ_ONCE(config.big_cap_khz);
++}
++
++/*
++ * 阶梯放开的第二级：第一档保持 ramp_hold_ms 后放开到稳态上限
++ * 在系统工作队列中执行，属于进程上下文，可安全更新 freq_qos
++ */
++static void cluster_ramp_work_handler(struct work_struct *work)
++{
++	struct delayed_work *dwork = to_delayed_work(work);
++	struct cluster_state *cluster =
++		container_of(dwork, struct cluster_state, ramp_work);
++	unsigned int cid = cluster->cluster_id;
++	unsigned long flags;
++	unsigned int target;
++
++	spin_lock_irqsave(&state_lock, flags);
++	/*
++	 * 簇又回到限频状态(或已有待处理动作)时放弃本次放开，
++	 * 避免和进入限频的路径抢写，把刚挂上的上限又拆掉
++	 */
++	if (cluster->power_save_mode || cluster->pending_freq_change) {
++		cluster->ramp_active = false;
++		spin_unlock_irqrestore(&state_lock, flags);
++		return;
++	}
++	target = cluster->saved_max_freq_khz;
++	cluster->saved_max_freq_khz = 0;
++	cluster->ramp_active = false;
++	spin_unlock_irqrestore(&state_lock, flags);
++
++	if (cid >= num_clusters)
++		return;
++
++	if (target == 0)
++		target = cluster_ceiling_freq(cid);
++
++	target = min(target, cluster_ceiling_freq(cid));
++	set_cluster_freq_constraint(cid, target);
++	pr_debug("Cluster %u ramp released to %u kHz\n", cid, target);
++}
++
++/*
++ * 重新套用稳态上限（sysfs 改 big_cap/prime_cap 后调用）
++ * 正在省电或阶梯中的簇跳过，等放开时再用新上限
++ */
++void sched_entity_freq_refresh_caps(void)
++{
++	unsigned int i;
++
++	for (i = 0; i < num_clusters; i++) {
++		unsigned int cap = get_cluster_cap(i);
++
++		cluster_states[i].ceiling_freq_khz = cap;
++
++		if (!cluster_states[i].qos_initialized)
++			continue;
++		if (cluster_states[i].saved_max_freq_khz ||
++		    cluster_states[i].ramp_active)
++			continue;
++
++		set_cluster_freq_constraint(i, cluster_ceiling_freq(i));
++	}
++}
++
+ /* 初始化cluster频率信息 */
+ static void init_cluster_freq_info(void)
+ {
+@@ -351,6 +459,10 @@ static void init_cluster_freq_info(void)
+ 	int cpu;
+ 
+ 	for (i = 0; i < num_clusters; i++) {
++		/* 先初始化阶梯定时器，避免异常路径下留下未初始化的 delayed_work */
++		INIT_DELAYED_WORK(&cluster_states[i].ramp_work,
++				  cluster_ramp_work_handler);
++
+ 		cpu = cpumask_first(&cluster_states[i].cpumask);
+ 		if (cpu >= nr_cpu_ids)
+ 			continue;
+@@ -365,8 +477,18 @@ static void init_cluster_freq_info(void)
+ 		cluster_states[i].target_freq_khz = config.normal_freq_khz;
+ 		cluster_states[i].qos_initialized = false;
+ 		cluster_states[i].saved_max_freq_khz = 0;
+-		/* 分级降频第二档阈值：active_cpus <= nr_cpus*3/4 时用 mid_freq */
+-		cluster_states[i].idle_threshold_2 = cluster_states[i].nr_cpus * 3 / 4;
++		/*
++		 * 分级降频第二档阈值：大簇按 nr/2(6核=3)，小簇不设中间档
++		 */
++		if (cluster_states[i].nr_cpus <= 2)
++			cluster_states[i].idle_threshold_2 = 0;
++		else
++			cluster_states[i].idle_threshold_2 =
++				cluster_states[i].nr_cpus / 2;
++		cluster_states[i].ceiling_freq_khz = 0;
++		cluster_states[i].mid_mode = false;
++		cluster_states[i].pending_release = false;
++		cluster_states[i].ramp_active = false;
+ 	}
+ }
+ 
+@@ -416,8 +538,8 @@ static unsigned int read_cluster_max_freq(unsigned int cluster_id)
+  * 统一的cluster频率变更工作处理函数 - 在进程上下文中执行
+  * 处理 freq_qos 约束更新和 DDR 频率联动
+  *
+- * 进入省电: 保存当前max_freq → 设QoS上限为min_freq
+- * 退出省电: 读当前max_freq，若仍为min_freq则恢复保存的值，否则保留
++ * 进入省电: 保存当前max_freq → 设QoS上限为 min_freq / mid_freq
++ * 退出省电: 先抬到 saved_max*ramp_pct/100 一档，ramp_hold_ms 后放开到稳态上限
+  */
+ static void cluster_freq_work_handler(struct work_struct *work)
+ {
+@@ -425,55 +547,94 @@ static void cluster_freq_work_handler(struct work_struct *work)
+ 	unsigned long flags;
+ 	bool ddr_power_save;
+ 
+-	/* 处理各cluster的待处理频率变更 */
+ 	for (i = 0; i < num_clusters; i++) {
+ 		struct cluster_state *cluster = &cluster_states[i];
+ 		unsigned int target_freq;
+-		unsigned int saved_freq;
+ 		bool do_update;
+-		bool is_enter;
++		bool do_release;
+ 
+ 		spin_lock_irqsave(&state_lock, flags);
+ 		do_update = cluster->pending_freq_change;
+ 		target_freq = cluster->target_freq_khz;
+-		saved_freq = cluster->saved_max_freq_khz;
+-		is_enter = (target_freq == config.min_freq_khz ||
+-			    target_freq == config.mid_freq_khz);
++		do_release = cluster->pending_release;
+ 		cluster->pending_freq_change = false;
+ 		spin_unlock_irqrestore(&state_lock, flags);
+ 
+ 		if (!do_update)
+ 			continue;
+ 
+-		if (is_enter) {
+-			/* 进入省电: 保存当前max_freq，然后设QoS约束 */
+-			unsigned int cur_max = read_cluster_max_freq(i);
+-			if (cur_max > 0) {
++		if (!do_release) {
++			unsigned int cur_max;
++
++			/* 进入限频：作废可能还在排队的阶梯定时器 */
++			cancel_delayed_work(&cluster->ramp_work);
++
++			spin_lock_irqsave(&state_lock, flags);
++			cluster->ramp_active = false;
++			cur_max = cluster->saved_max_freq_khz;
++			spin_unlock_irqrestore(&state_lock, flags);
++
++			/*
++			 * 只在第一次进入时保存原上限，避免把自己的限频值存成"原上限"
++			 */
++			if (cur_max == 0) {
++				cur_max = read_cluster_max_freq(i);
+ 				spin_lock_irqsave(&state_lock, flags);
+-				cluster->saved_max_freq_khz = cur_max;
++				if (cur_max > 0 && cluster->saved_max_freq_khz == 0)
++					cluster->saved_max_freq_khz = cur_max;
+ 				spin_unlock_irqrestore(&state_lock, flags);
+ 			}
++
+ 			set_cluster_freq_constraint(i, target_freq);
+ 		} else {
+-			/* 退出省电: 检查当前max_freq决定恢复策略 */
+-			unsigned int cur_max = read_cluster_max_freq(i);
+-			unsigned int restore_freq;
++			unsigned int saved, ramp_freq, pct, hold;
+ 
+ 			spin_lock_irqsave(&state_lock, flags);
+-			if (cur_max == config.min_freq_khz && cluster->saved_max_freq_khz > 0) {
+-				/* 仍是我们设的最低频，恢复原值 */
+-				restore_freq = cluster->saved_max_freq_khz;
+-			} else {
+-				/* 别的模块已经改过了，保留当前值不动 */
+-				restore_freq = 0;
+-			}
++			saved = cluster->saved_max_freq_khz;
+ 			cluster->saved_max_freq_khz = 0;
++			cluster->ramp_active = false;
++			spin_unlock_irqrestore(&state_lock, flags);
++
++			/*
++			 * 无条件恢复自己保存的原上限：
++			 * freq_qos 取所有 MAX 请求的最小值，恢复不会突破别的模块
++			 * （例如温控）更严格的约束
++			 */
++			if (saved == 0) {
++				set_cluster_freq_constraint(i,
++					cluster_ceiling_freq(i));
++				continue;
++			}
++
++			pct = READ_ONCE(config.ramp_pct);
++			hold = READ_ONCE(config.ramp_hold_ms);
++
++			if (pct >= 100 || hold == 0) {
++				set_cluster_freq_constraint(i,
++					min(saved, cluster_ceiling_freq(i)));
++				continue;
++			}
++
++			/* 第一档：saved*pct%，不低于 mid_freq，不高于稳态上限 */
++			ramp_freq = (unsigned int)((unsigned long long)saved *
++						   pct / 100);
++			if (ramp_freq < READ_ONCE(config.mid_freq_khz))
++				ramp_freq = READ_ONCE(config.mid_freq_khz);
++			if (ramp_freq > saved)
++				ramp_freq = saved;
++			ramp_freq = min(ramp_freq, cluster_ceiling_freq(i));
++
++			set_cluster_freq_constraint(i, ramp_freq);
++
++			spin_lock_irqsave(&state_lock, flags);
++			cluster->saved_max_freq_khz = saved;
++			cluster->ramp_active = true;
+ 			spin_unlock_irqrestore(&state_lock, flags);
+ 
+-			if (restore_freq > 0)
+-				set_cluster_freq_constraint(i, restore_freq);
+-			else
+-				set_cluster_freq_constraint(i, FREQ_QOS_MAX_DEFAULT_VALUE);
++			schedule_delayed_work(&cluster->ramp_work,
++					      msecs_to_jiffies(hold));
++			pr_debug("Cluster %u ramp stage1 %u kHz, hold %u ms\n",
++				 i, ramp_freq, hold);
+ 		}
+ 	}
+ 
+@@ -667,16 +828,20 @@ static void sched_tick_hook(void *unused, struct rq *rq)
+ 		if (!cluster->power_save_mode &&
+ 		    cluster->active_cpus <= get_cluster_idle_threshold(state->cluster_id)) {
+ 			cluster->power_save_mode = true;
++			cluster->mid_mode = false;
+ 			cluster->pending_freq_change = true;
++			cluster->pending_release = false;
+ 			cluster->target_freq_khz = config.min_freq_khz;
+ 			saved_cluster_id = state->cluster_id;
+ 			saved_target_freq = config.min_freq_khz;
+ 			need_freq_update = true;
+ 			enter_power_save = true;
+-		} else if (!cluster->power_save_mode &&
++		} else if (!cluster->power_save_mode && !cluster->mid_mode &&
+ 			   cluster->active_cpus <= cluster->idle_threshold_2) {
+ 			/* 温和降频到 mid_freq，不标记 cluster 为 power_save */
++			cluster->mid_mode = true;
+ 			cluster->pending_freq_change = true;
++			cluster->pending_release = false;
+ 			cluster->target_freq_khz = config.mid_freq_khz;
+ 			saved_cluster_id = state->cluster_id;
+ 			saved_target_freq = config.mid_freq_khz;
+@@ -687,11 +852,13 @@ static void sched_tick_hook(void *unused, struct rq *rq)
+ 	goto out;
+ 
+ check_cluster_exit:
+-	/* 统一的cluster退出省电检查（单任务超时和runq升频共用） */
+-	if (cluster->power_save_mode &&
++	/* 统一的cluster退出检查（单任务超时和runq升频共用），最低档/中间档都要能放开 */
++	if ((cluster->power_save_mode || cluster->mid_mode) &&
+ 	    cluster->active_cpus >= get_cluster_active_threshold(state->cluster_id)) {
+ 		cluster->power_save_mode = false;
++		cluster->mid_mode = false;
+ 		cluster->pending_freq_change = true;
++		cluster->pending_release = true;
+ 		cluster->target_freq_khz = FREQ_QOS_MAX_DEFAULT_VALUE;
+ 		saved_cluster_id = state->cluster_id;
+ 		need_freq_update = true;
+@@ -742,6 +909,9 @@ void sched_entity_freq_enable(bool enable)
+ 			cluster_states[i].target_freq_khz = FREQ_QOS_MAX_DEFAULT_VALUE;
+ 			cluster_states[i].active_cpus = 0;
+ 			cluster_states[i].saved_max_freq_khz = 0;
++			cluster_states[i].mid_mode = false;
++			cluster_states[i].pending_release = false;
++			cluster_states[i].ramp_active = false;
+ 		}
+ 	}
+ 	spin_unlock_irqrestore(&state_lock, flags);
+@@ -751,6 +921,10 @@ void sched_entity_freq_enable(bool enable)
+ 		if (freq_workqueue)
+ 			flush_workqueue(freq_workqueue);
+ 
++		/* 取消所有未触发的阶梯定时器 */
++		for (i = 0; i < num_clusters; i++)
++			cancel_delayed_work_sync(&cluster_states[i].ramp_work);
++
+ 		/* 锁外执行 QoS 更新 */
+ 		for (i = 0; i < num_clusters; i++) {
+ 			if (cluster_states[i].qos_initialized)
+@@ -764,8 +938,9 @@ void sched_entity_freq_enable(bool enable)
+ 			cluster_states[i].pending_freq_change = false;
+ 		spin_unlock_irqrestore(&state_lock, flags);
+ 	} else {
+-		/* 启用时重新初始化active_cpus */
++		/* 启用时重新初始化active_cpus，并重新套用稳态上限 */
+ 		init_active_cpus_from_runqueues();
++		sched_entity_freq_refresh_caps();
+ 	}
+ 
+ 	pr_info("Feature %s\n", enable ? "enabled" : "disabled");
+@@ -823,6 +998,9 @@ static int __init sched_entity_freq_init(void)
+ 		}
+ 	}
+ 
++	/* 套用配置的稳态上限(默认 0 = 不限) */
++	sched_entity_freq_refresh_caps();
++
+ 	/* 根据当前runqueue状态初始化active_cpus计数器 */
+ 	init_active_cpus_from_runqueues();
+ 
+@@ -884,6 +1062,10 @@ static void __exit sched_entity_freq_exit(void)
+ 	/* 等待所有CPU退出hook，防止UAF */
+ 	tracepoint_synchronize_unregister();
+ 
++	/* 取消阶梯定时器，避免卸载后回调访问已释放内存 */
++	for (i = 0; i < num_clusters; i++)
++		cancel_delayed_work_sync(&cluster_states[i].ramp_work);
++
+ 	/* 清理cluster QoS约束 */
+ 	for (i = 0; i < num_clusters; i++) {
+ 		cleanup_cluster_qos(i);
+diff --git a/drivers/mihw/dcvs_arbi/sched_entity_freq_sysfs.c b/drivers/mihw/dcvs_arbi/sched_entity_freq_sysfs.c
+index 033194f..af2cf71 100644
+--- a/drivers/mihw/dcvs_arbi/sched_entity_freq_sysfs.c
++++ b/drivers/mihw/dcvs_arbi/sched_entity_freq_sysfs.c
+@@ -289,6 +289,98 @@ static ssize_t ddr_min_freq_store(struct kobject *kobj, struct kobj_attribute *a
+ 	return count;
+ }
+ 
++static ssize_t ramp_pct_show(struct kobject *kobj, struct kobj_attribute *attr,
++			    char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(config.ramp_pct));
++}
++
++static ssize_t ramp_pct_store(struct kobject *kobj, struct kobj_attribute *attr,
++			     const char *buf, size_t count)
++{
++	int ret;
++	unsigned int val;
++
++	ret = kstrtouint(buf, 10, &val);
++	if (ret < 0)
++		return ret;
++	if (val > 100)
++		return -EINVAL;
++
++	WRITE_ONCE(config.ramp_pct, val);
++	pr_info("ramp_pct set to %u\n", val);
++
++	return count;
++}
++
++static ssize_t ramp_hold_ms_show(struct kobject *kobj, struct kobj_attribute *attr,
++				char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(config.ramp_hold_ms));
++}
++
++static ssize_t ramp_hold_ms_store(struct kobject *kobj, struct kobj_attribute *attr,
++				 const char *buf, size_t count)
++{
++	int ret;
++	unsigned int val;
++
++	ret = kstrtouint(buf, 10, &val);
++	if (ret < 0)
++		return ret;
++
++	WRITE_ONCE(config.ramp_hold_ms, val);
++	pr_info("ramp_hold_ms set to %u ms\n", val);
++
++	return count;
++}
++
++static ssize_t big_cap_show(struct kobject *kobj, struct kobj_attribute *attr,
++			   char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(config.big_cap_khz));
++}
++
++static ssize_t big_cap_store(struct kobject *kobj, struct kobj_attribute *attr,
++			    const char *buf, size_t count)
++{
++	int ret;
++	unsigned int val;
++
++	ret = kstrtouint(buf, 10, &val);
++	if (ret < 0)
++		return ret;
++
++	WRITE_ONCE(config.big_cap_khz, val);
++	sched_entity_freq_refresh_caps();
++	pr_info("big_cap set to %u kHz\n", val);
++
++	return count;
++}
++
++static ssize_t prime_cap_show(struct kobject *kobj, struct kobj_attribute *attr,
++			     char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(config.prime_cap_khz));
++}
++
++static ssize_t prime_cap_store(struct kobject *kobj, struct kobj_attribute *attr,
++			      const char *buf, size_t count)
++{
++	int ret;
++	unsigned int val;
++
++	ret = kstrtouint(buf, 10, &val);
++	if (ret < 0)
++		return ret;
++
++	WRITE_ONCE(config.prime_cap_khz, val);
++	sched_entity_freq_refresh_caps();
++	pr_info("prime_cap set to %u kHz\n", val);
++
++	return count;
++}
++
+ /* Sysfs属性定义 */
+ static struct kobj_attribute enable_attr =
+ 	__ATTR(enable, 0664, enable_show, enable_store);
+@@ -326,6 +418,18 @@ static struct kobj_attribute ddr_freq_sync_attr =
+ static struct kobj_attribute ddr_min_freq_attr =
+ 	__ATTR(ddr_min_freq, 0664, ddr_min_freq_show, ddr_min_freq_store);
+ 
++static struct kobj_attribute ramp_pct_attr =
++	__ATTR(ramp_pct, 0664, ramp_pct_show, ramp_pct_store);
++
++static struct kobj_attribute ramp_hold_ms_attr =
++	__ATTR(ramp_hold_ms, 0664, ramp_hold_ms_show, ramp_hold_ms_store);
++
++static struct kobj_attribute big_cap_attr =
++	__ATTR(big_cap, 0664, big_cap_show, big_cap_store);
++
++static struct kobj_attribute prime_cap_attr =
++	__ATTR(prime_cap, 0664, prime_cap_show, prime_cap_store);
++
+ static struct attribute *sched_entity_freq_attrs[] = {
+ 	&enable_attr.attr,
+ 	&idle_threshold_attr.attr,
+@@ -339,6 +443,10 @@ static struct attribute *sched_entity_freq_attrs[] = {
+ 	&fast_switch_delay_attr.attr,
+ 	&ddr_freq_sync_attr.attr,
+ 	&ddr_min_freq_attr.attr,
++	&ramp_pct_attr.attr,
++	&ramp_hold_ms_attr.attr,
++	&big_cap_attr.attr,
++	&prime_cap_attr.attr,
+ 	NULL,
+ };
+ 
