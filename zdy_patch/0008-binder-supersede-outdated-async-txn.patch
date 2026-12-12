@@ -1,0 +1,56 @@
+diff --git a/drivers/android/binder.c b/drivers/android/binder.c
+--- a/drivers/android/binder.c
++++ b/drivers/android/binder.c
+@@ -72,6 +72,8 @@
+ #include <uapi/linux/android/binder.h>
+ 
+ #include <linux/cacheflush.h>
++#include <linux/cgroup.h>
++#include <linux/sched/jobctl.h>
+ 
+ #include "binder_netlink.h"
+ ANDROID_KABI_DECLONLY(net);
+@@ -3016,6 +3018,33 @@
+ 	return NULL;
+ }
+ 
++/*
++ * MI: 目标进程被 freezer 冻住时，允许新来的 oneway 事务顶掉
++ * node->async_todo 里已经过期的那一条。
++ *
++ * 冻结的 app 不会及时消费 async 事务，发送方持续投递只会让
++ * async_todo 无上限增长；这里沿用上游 TF_UPDATE_TXN 的顶替机制，
++ * 由 binder_proc_transaction() 自己的 t_outdated 路径在放锁之后
++ * 统一释放（进程上下文，可以安全睡眠），本函数只负责判断。
++ */
++static bool binder_frozen_target_should_update(struct binder_proc *proc)
++{
++	struct task_struct *task = READ_ONCE(proc->tsk);
++
++	if (!task)
++		return false;
++
++	/* Android 的 app 冻结走 cgroup v2 freezer，落在 task->frozen */
++	if (cgroup_task_frozen(task))
++		return true;
++
++	/* 正在进入冻结的过渡态 */
++	if (READ_ONCE(task->jobctl) & JOBCTL_TRAP_FREEZE)
++		return true;
++
++	return !!(READ_ONCE(task->__state) & TASK_FROZEN);
++}
++
+ /**
+  * binder_proc_transaction() - sends a transaction to a process and wakes it up
+  * @t:		transaction to send
+@@ -3089,7 +3118,8 @@
+ 		if (enqueue_task)
+ 			binder_enqueue_work_ilocked(&t->work, &proc->todo);
+ 	} else {
+-		if ((t->flags & TF_UPDATE_TXN) && frozen) {
++		if (((t->flags & TF_UPDATE_TXN) && frozen) ||
++		    binder_frozen_target_should_update(proc)) {
+ 			t_outdated = binder_find_outdated_transaction_ilocked(t,
+ 									      &node->async_todo);
+ 			if (t_outdated) {
