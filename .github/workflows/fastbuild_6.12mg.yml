@@ -558,6 +558,7 @@ jobs:
           wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zdy_patch/0004-boost-scope.patch
           wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zdy_patch/0005-suh-soft-cap.patch
           wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zdy_patch/0006-canoe-demand-factor.patch
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zdy_patch/0008-binder-supersede-outdated-async-txn.patch
           wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zdy_patch/0009-dcvs-arbi-calibration.patch
           patch -p1 -F 3 < 0001-bootargs-governor-walt.patch || true
           patch -p1 -F 3 < 0002-thermal-trip-ddr-90c.patch || true
@@ -565,6 +566,7 @@ jobs:
           patch -p1 -F 3 < 0004-boost-scope.patch || true
           patch -p1 -F 3 < 0005-suh-soft-cap.patch || true
           patch -p1 -F 3 < 0006-canoe-demand-factor.patch || true
+          patch -p1 -F 3 < 0008-binder-supersede-outdated-async-txn.patch || true
           patch -p1 -F 3 < 0009-dcvs-arbi-calibration.patch || true
 
       - name: 启用ADIOS IO调度器
