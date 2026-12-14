@@ -65,6 +65,11 @@ on:
         required: true
         type: boolean
         default: 'false'
+      xiaomibd_enable:
+        description: '增加小米补丁'
+        required: true
+        type: boolean
+        default: 'true'
       xiaomi_enable:
         description: '是否启用自定义小米特性'
         required: true
@@ -518,6 +523,39 @@ jobs:
               # echo "CONFIG_DRM_LINDROID_EVDI=y" >> ./arch/arm64/configs/gki_defconfig
             fi
           fi
+
+      - name: 增加小米补丁
+        if: inputs.xiaomibd_enable
+        run: |
+          echo "正在增加小米补丁"
+          cd kernel_workspace
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/mi_patch/01-satellite-rsmc.patch
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/mi_patch/02-satellite-ntn.patch
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/mi_patch/03-rfchip.patch
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/mi_patch/04-iorap2.patch
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/mi_patch/05-xiaomi-drivers.patch
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/mi_patch/06-fingerprint-mi_fp.patch
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/mi_patch/07-haptics.patch
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/mi_patch/08-usb-eusb2.patch
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/mi_patch/09-mm-dynamic-readahead.patch
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/mi_patch/10-dio-dma-mapper.patch
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/mi_patch/11-powerinsight.patch
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/mi_patch/12-stmvl53l5.patch
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/mi_patch/99-wiring-makefile.patch
+
+          patch -p1 -F 3 < 01-satellite-rsmc.patch || true
+          patch -p1 -F 3 < 02-satellite-ntn.patch || true
+          patch -p1 -F 3 < 03-rfchip.patch || true
+          patch -p1 -F 3 < 04-iorap2.patch || true
+          patch -p1 -F 3 < 05-xiaomi-drivers.patch || true
+          patch -p1 -F 3 < 06-fingerprint-mi_fp.patch || true
+          patch -p1 -F 3 < 07-haptics.patch || true
+          patch -p1 -F 3 < 08-usb-eusb2.patch || true
+          patch -p1 -F 3 < 09-mm-dynamic-readahead.patch || true
+          patch -p1 -F 3 < 10-dio-dma-mapper.patch || true
+          patch -p1 -F 3 < 11-powerinsight.patch || true
+          patch -p1 -F 3 < 12-stmvl53l5.patch || true
+          patch -p1 -F 3 < 99-wiring-makefile.patch || true
 
       - name: 启用自定义小米特性
         if: inputs.xiaomi_enable
