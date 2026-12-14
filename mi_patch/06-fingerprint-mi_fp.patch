@@ -1,0 +1,2804 @@
+diff --git a/drivers/input/fingerprint/Makefile b/drivers/input/fingerprint/Makefile
+new file mode 100644
+index 0000000..3d10c97
+--- /dev/null
++++ b/drivers/input/fingerprint/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0
++obj-y += mi_fp/
+diff --git a/drivers/input/fingerprint/mi_fp/Kconfig b/drivers/input/fingerprint/mi_fp/Kconfig
+new file mode 100644
+index 0000000..b02e104
+--- /dev/null
++++ b/drivers/input/fingerprint/mi_fp/Kconfig
+@@ -0,0 +1,25 @@
++config FINGERPRINT_MI_FP
++	tristate "Finger print card mi_fp"
++	default n
++	help
++	  Say Y here to enable support for retrieving self-test reports.
++	  If unsure, say N.
++	  To compile this driver as a module, choose M here.
++
++config FP_HAVE_MULTI_SCREEN
++	bool "Have multi screen"
++	default n
++	help
++	  Enable register two screen in driver
++
++config SIDE_FINGERPRINT
++	bool "Side fingerprint"
++	default n
++	help
++	  Side fingerprint configuration
++
++config FOD_FINGERPRINT
++	bool "Fod fingerprint"
++	default n
++	help
++	  Fod fingerprint configuration
+diff --git a/drivers/input/fingerprint/mi_fp/Makefile b/drivers/input/fingerprint/mi_fp/Makefile
+new file mode 100644
+index 0000000..239161b
+--- /dev/null
++++ b/drivers/input/fingerprint/mi_fp/Makefile
+@@ -0,0 +1,26 @@
++#
++# Makefile for the fingerprint device.
++#
++# ifneq ($(KERNELRELEASE),)
++mi_fp-objs := fp_driver.o fp_netlink.o fp_platform.o fp_input.o
++obj-m := mi_fp.o
++
++# else
++# 	KDIR = $(OUT)/obj/KERNEL_OBJ
++# 	CROSS_COMPILE = $(ANDROID_TOOLCHAIN)/aarch64-linux-android-
++# 	CLANG = $(ANDROID_BUILD_TOP)/prebuilts/clang/host/linux-x86/clang-r370808
++# 	REAL_CC = $(CLANG)/bin/clang
++# 	AR = $(CLANG)/bin/llvm-ar
++# 	LLVM_NM = $(CLANG)/bin/ybyllvm-nm
++# 	LD = $(CLANG)/bin/ld.lld
++
++# .PHONY: clean
++
++# default::
++# 	$(MAKE) ARCH=arm64 CROSS_COMPILE=$(CROSS_COMPILE) REAL_CC=$(REAL_CC) CLANG_TRIPLE=aarch64-linux-gnu- AR=$(AR) LLVM_NM=$(LLVM_NM) LD=$(LD) -C $(KDIR) M=$(PWD) modules
++# clean:
++# 	@rm -rf *.o* *.order *.symvers *.mod* .*.o.cmd .*.mod.o.cmd .*.ko.cmd .tmp_versions *.ko
++
++# endif
++
++
+diff --git a/drivers/input/fingerprint/mi_fp/fp_driver.c b/drivers/input/fingerprint/mi_fp/fp_driver.c
+new file mode 100644
+index 0000000..f2780e6
+--- /dev/null
++++ b/drivers/input/fingerprint/mi_fp/fp_driver.c
+@@ -0,0 +1,1609 @@
++#include "fp_driver.h"
++#define WAKELOCK_HOLD_TIME 2000	/* in ms */
++#define FP_UNLOCK_REJECTION_TIMEOUT (WAKELOCK_HOLD_TIME - 500) /*ms*/
++/*device name after register in charater*/
++#define FP_DEV_NAME "xiaomi-fp"
++#define FP_CLASS_NAME "xiaomi_fp"
++#define FP_INPUT_NAME "uinput-xiaomi"
++#define FP_ID_DEV_NAME "mifp_id"
++
++#ifdef CONFIG_FP_MTK_PLATFORM
++#include "teei_fp.h"
++#include "tee_client_api.h"
++
++extern void mt_spi_enable_master_clk(struct spi_device *spidev);
++extern void mt_spi_disable_master_clk(struct spi_device *spidev);
++
++static atomic_t clk_ref = ATOMIC_INIT(0);
++static void fp_spi_clk_enable(struct spi_device *spi)
++{
++        if (atomic_read(&clk_ref) == 0) {
++                pr_debug("enable spi clk\n");
++                mt_spi_enable_master_clk(spi);
++                atomic_inc(&clk_ref);
++                pr_debug("increase spi clk ref to %d\n",atomic_read(&clk_ref));
++        }
++}
++static void fp_spi_clk_disable(struct spi_device *spi)
++{
++        if (atomic_read(&clk_ref) == 1) {
++                atomic_dec(&clk_ref);
++                pr_debug(" disable spi clk\n");
++                mt_spi_disable_master_clk(spi);
++                pr_debug( "decrease spi clk ref to %d\n",atomic_read(&clk_ref));
++        }
++}
++#endif
++
++/*************************************************************/
++static LIST_HEAD(device_list);
++static DEFINE_MUTEX(device_list_lock);
++struct work_struct fp_display_work;
++static struct fp_device fp;
++
++#ifndef XIAOMI_DRM_INTERFACE_WA
++
++static struct drm_panel *prim_panel;
++static void *cookie = NULL;
++#if IS_ENABLED(CONFIG_FP_HAVE_MULTI_SCREEN)
++static struct drm_panel *sec_panel;
++static void *cookie_sec = NULL;
++#endif
++
++static int fp_check_panel(struct device_node *np)
++{
++	int i;
++	int count;
++	struct device_node *node;
++	struct drm_panel *panel;
++
++	if(!np) {
++		pr_err("device is null,failed to find active panel\n");
++		return -ENODEV;
++	}
++	count = of_count_phandle_with_args(np, "panel", NULL);
++	pr_info("%s:of_count_phandle_with_args:count=%d\n", __func__,count);
++	if (count <= 0) {
++	#if IS_ENABLED(CONFIG_FP_HAVE_MULTI_SCREEN)
++		goto find_sec_panel;
++	#endif
++		return -ENODEV;
++	}
++	for (i = 0; i < count; i++) {
++		node = of_parse_phandle(np, "panel", i);
++		panel = of_drm_find_panel(node);
++		of_node_put(node);
++		if (!IS_ERR(panel)) {
++			prim_panel = panel;
++			pr_info("%s:prim_panel = panel\n", __func__);
++			break;
++		} else {
++			prim_panel = NULL;
++			pr_info("%s:prim_panel = NULL\n", __func__);
++		}
++	}
++	if (PTR_ERR(prim_panel) == -EPROBE_DEFER) {
++		pr_err("%s ERROR: Cannot find prim_panel of node!", __func__);
++	}
++
++#if IS_ENABLED(CONFIG_FP_HAVE_MULTI_SCREEN)
++find_sec_panel:
++	count = of_count_phandle_with_args(np, "panel1", NULL);
++	pr_info("%s:of_count_phandle_with_args:count=%d\n", __func__,count);
++	if (count <= 0)
++		return -ENODEV;
++	for (i = 0; i < count; i++) {
++		node = of_parse_phandle(np, "panel1", i);
++		panel = of_drm_find_panel(node);
++		of_node_put(node);
++		if (!IS_ERR(panel)) {
++			sec_panel = panel;
++			pr_info("%s:sec_panel = panel\n", __func__);
++			break;
++		} else {
++			sec_panel = NULL;
++			pr_info("%s:sec_panel = NULL\n", __func__);
++		}
++	}
++	if (PTR_ERR(sec_panel) == -EPROBE_DEFER) {
++		pr_err("%s ERROR: Cannot find sec_panel of node!", __func__);
++	}
++#endif
++	return PTR_ERR(panel);
++}
++
++static void fp_screen_state_for_fingerprint_callback(enum panel_event_notifier_tag notifier_tag,
++            struct panel_event_notification *notification, void *client_data)
++{
++	struct fp_device *fp_dev = client_data;
++	if (!fp_dev)
++		return;
++
++	if (!notification) {
++		pr_err("%s:Invalid notification\n", __func__);
++		return;
++	}
++
++	if(notification->notif_data.early_trigger) {
++		return;
++	}
++	if(notifier_tag == PANEL_EVENT_NOTIFICATION_PRIMARY || notifier_tag == PANEL_EVENT_NOTIFICATION_SECONDARY){
++		switch (notification->notif_type) {
++			case DRM_PANEL_EVENT_UNBLANK:
++				pr_debug("%s:DRM_PANEL_EVENT_UNBLANK\n", __func__);
++				if (fp_dev->device_available == 1) {
++					fp_dev->fb_black = 0;
++					if (fp_dev->fp_netlink_enabled)
++						fp_netlink_send(fp_dev, FP_NETLINK_SCREEN_ON);
++				}
++				break;
++			case DRM_PANEL_EVENT_BLANK:
++				pr_debug("%s:DRM_PANEL_EVENT_BLANK\n", __func__);
++				if (fp_dev->device_available == 1 && fp_dev->fb_black == 0) {
++					fp_dev->fb_black = 1;
++					fp_dev->wait_finger_down = true;
++					if (fp_dev->fp_netlink_enabled)
++						fp_netlink_send(fp_dev, FP_NETLINK_SCREEN_OFF);
++				}
++				break;
++			default:
++				break;
++		}
++	}
++}
++
++static void fp_register_panel_notifier_work(struct work_struct *work)
++{
++	struct fp_device *fp_dev = container_of(work, struct fp_device, screen_state_dw.work);
++	int error = 0;
++	static int retry_count = 0;
++	struct device_node *node;
++	node = of_find_node_by_name(NULL, "fingerprint-screen");
++	if (!node) {
++		pr_err("%s ERROR: Cannot find node with panel!", __func__);
++		return;
++	}
++
++	error = fp_check_panel(node);
++	if (prim_panel) {
++		pr_info("success to get primary panel, retry times = %d",retry_count);
++		if (!cookie) {
++			cookie = panel_event_notifier_register(PANEL_EVENT_NOTIFICATION_PRIMARY,
++					PANEL_EVENT_NOTIFIER_CLIENT_FINGERPRINT, prim_panel,
++					fp_screen_state_for_fingerprint_callback, (void*)fp_dev);
++			if (IS_ERR(cookie))
++				pr_err("%s:Failed to register for prim_panel events\n", __func__);
++			else
++				pr_info("%s:prim_panel_event_notifier_register register succeed\n", __func__);
++		}
++	} else {
++		pr_err("Failed to register primary panel notifier, try again\n");
++		if (retry_count++ < 5) {
++			queue_delayed_work(fp_dev->screen_state_wq, &fp_dev->screen_state_dw, 5 * HZ);
++		} else {
++			pr_err("Failed to register primary panel notifier, not try\n");
++		}
++	}
++
++#if IS_ENABLED(CONFIG_FP_HAVE_MULTI_SCREEN)
++	if (sec_panel) {
++		pr_info("success to get second panel, retry times = %d",retry_count);
++		if (!cookie_sec) {
++			cookie_sec = panel_event_notifier_register(PANEL_EVENT_NOTIFICATION_SECONDARY,
++					PANEL_EVENT_NOTIFIER_CLIENT_FINGERPRINT_SECOND, sec_panel,
++					fp_screen_state_for_fingerprint_callback, (void*)fp_dev);
++			if (IS_ERR(cookie_sec))
++				pr_err("%s:Failed to register for sec_panel events\n", __func__);
++			else
++				pr_info("%s:sec_panel_event_notifier_register register succeed\n", __func__);
++		}
++	} else {
++		pr_err("Failed to register second panel notifier, try again\n");
++		if (retry_count++ < 5) {
++			queue_delayed_work(fp_dev->screen_state_wq, &fp_dev->screen_state_dw, 5 * HZ);
++		} else {
++			pr_err("Failed to register second panel notifier, not try\n");
++		}
++    }
++#endif
++}
++#endif /*XIAOMI_DRM_INTERFACE_WA*/
++
++#ifdef FP_ULTRA_QCOM
++static int get_events_fifo_len_locked(
++		struct fp_device *fp_dev, int minor_no)
++{
++	int len = 0;
++
++	if (minor_no == MINOR_NUM_IPC) {
++		mutex_lock(&fp_dev->ipc_events_mutex);
++		len = kfifo_len(&fp_dev->ipc_events);
++		mutex_unlock(&fp_dev->ipc_events_mutex);
++	}
++
++	return len;
++}
++
++static irqreturn_t qbt_ipc_irq_handler(int irq, void *dev_id)
++{
++	struct fp_device *fp_dev = (struct fp_device *)dev_id;
++
++	if (!fp_dev) {
++		pr_err("NULL pointer passed\n");
++		return IRQ_HANDLED;
++	}
++
++	if (irq != fp_dev->fw_ipc.irq) {
++		pr_warn("invalid irq %d (expected %d)\n",
++			irq, fp_dev->fw_ipc.irq);
++		return IRQ_HANDLED;
++	}
++
++	fp_local_time_printk("IPC event received at time %lu uS\n",
++			(unsigned long)ktime_to_us(ktime_get()));
++
++	if (fp_dev->intr1_trigger_high){
++		if (gpio_get_value(fp_dev->fw_ipc.gpio)) {
++			irq_set_irq_type(fp_dev->fw_ipc.irq, IRQ_TYPE_LEVEL_LOW);
++			fp_local_time_printk("IPC IRQ_TYPE_LEVEL_LOW \n");
++		} else {
++			irq_set_irq_type(fp_dev->fw_ipc.irq, IRQ_TYPE_LEVEL_HIGH);
++			fp_local_time_printk("IPC IRQ_TYPE_LEVEL_HIGH \n");
++			return IRQ_HANDLED;
++		}
++	}
++
++	fp_acquire_stay_wake(fp_dev);
++	schedule_work(&fp_dev->fw_ipc.work);
++
++	return IRQ_HANDLED;
++}
++
++static void qbt_irq_report_event(struct work_struct *work)
++{
++	struct fp_device *fp_dev;
++	struct ipc_event fw_ev_des;
++
++	if (!work) {
++		pr_err("NULL pointer passed\n");
++		return;
++	}
++	fp_dev = container_of(work, struct fp_device, fw_ipc.work);
++
++	fw_ev_des.ev = FW_EVENT_IPC;
++	mutex_lock(&fp_dev->ipc_events_mutex);
++	if (!kfifo_put(&fp_dev->ipc_events, fw_ev_des)) {
++		pr_err("ipc events: fifo full, drop event %d\n",
++				(int) fw_ev_des.ev);
++	} else {
++		fp_local_time_printk("IPC event %d queued at time %lu uS\n", fw_ev_des.ev,
++				(unsigned long)ktime_to_us(ktime_get()));
++	}
++	mutex_unlock(&fp_dev->ipc_events_mutex);
++	wake_up_interruptible(&fp_dev->read_wait_queue_ipc);
++	fp_release_stay_wake(fp_dev);
++}
++
++static int enable_intr2_report(struct fp_device *fp_dev)
++{
++	pinctrl_select_state(fp_dev->pinctrl, fp_dev->pins_intr2_low);
++	fp_dev->intr2_state = 0;
++	fp_dev->position.enable = true;
++
++	return 0;
++}
++
++static void disable_intr2_report(struct fp_device *fp_dev)
++{
++	fp_dev->position.enable = false;
++	fp_dev->position.SLOT_MAP = 0;
++	fp_dev->position.SLOT_CUR = 0;
++	memset(fp_dev->position.TRACKING_ID, 0, sizeof(int) * 32);
++	memset(fp_dev->position.touch_x, 0, sizeof(int) * 32);
++	memset(fp_dev->position.touch_y, 0, sizeof(int) * 32);
++}
++
++static int setup_ipc_irq(struct fp_device *fp_dev)
++{
++	int rc = 0;
++	const char *desc = "qbt_ipc";
++
++	INIT_WORK(&fp_dev->fw_ipc.work, qbt_irq_report_event);
++	fp_dev->fw_ipc.work_init = true;
++
++	pr_debug("irq %d gpio %d\n",
++			fp_dev->fw_ipc.irq, fp_dev->fw_ipc.gpio);
++
++	if (fp_dev->fw_ipc.irq < 0) {
++		rc = fp_dev->fw_ipc.irq;
++		pr_err("no irq for gpio %d, error=%d\n",
++		  fp_dev->fw_ipc.gpio, rc);
++		goto end;
++	}
++
++	gpio_direction_input(fp_dev->fw_ipc.gpio);
++
++  	if (fp_dev->intr1_trigger_high){
++		rc = request_threaded_irq(fp_dev->fw_ipc.irq, NULL, qbt_ipc_irq_handler,
++						IRQF_ONESHOT |
++						IRQF_TRIGGER_HIGH, desc,
++						fp_dev);
++		pr_err("IPC trigger is high\n");
++	} else {
++		rc = request_threaded_irq(fp_dev->fw_ipc.irq, NULL, qbt_ipc_irq_handler,
++						IRQF_ONESHOT |
++						IRQF_TRIGGER_FALLING, desc,
++						fp_dev);
++		pr_err("IPC trigger is falling\n");
++	}
++
++	if (rc < 0) {
++		pr_err("failed to register for ipc irq %d, rc = %d\n",
++			fp_dev->fw_ipc.irq, rc);
++		goto end;
++	}
++
++end:
++	pr_debug("Setup ipc irq success, rc=%d\n", rc);
++	return rc;
++}
++
++static void free_ipc_irq(struct fp_device *fp_dev)
++{
++	if (fp_dev->fw_ipc.irq) {
++		if (fp_dev->fw_ipc.irq_enabled) {
++			disable_irq(fp_dev->fw_ipc.irq);
++			fp_dev->fw_ipc.irq_enabled = false;
++			pr_debug("disable fw_ipc.irq success!\n");
++		} else {
++			pr_err("fw_ipc.irq is already disable!\n");
++		}
++		free_irq(fp_dev->fw_ipc.irq, fp_dev);
++		fp_dev->fw_ipc.work_init = false;
++	} else {
++		pr_err("fw_ipc.irq is not apply!\n");
++	}
++}
++
++#endif
++
++static ssize_t set_intr2_fd(struct device *dev,
++				   struct device_attribute *attr,
++				   const char *buf, size_t count)
++{
++	struct fp_device *fp_dev = &fp;
++
++	if (fp_dev->intr2_side_config == 1 && fp_dev->intr2_AP_pin_enable) {
++		spin_lock(&fp_dev->intr2_events_lock);
++		if (!strncmp(buf, "0", strlen("0"))) {
++			fp_local_time_printk("sysfs: set intr2 low");
++			pinctrl_select_state(fp_dev->pinctrl, fp_dev->pins_intr2_low);
++			fp_dev->intr2_state = 0;
++		} else if (!strncmp(buf, "1", strlen("1"))) {
++			fp_local_time_printk("sysfs: set intr2 high");
++			pinctrl_select_state(fp_dev->pinctrl, fp_dev->pins_intr2_high);
++			fp_dev->intr2_state = 1;
++		} else {
++			pr_err("unknown operation set 0");
++		}
++		spin_unlock(&fp_dev->intr2_events_lock);
++	} else {
++		pr_err("intr2 is not enable or config to AP");
++		return -EINVAL;
++	}
++
++	return count;
++}
++
++static ssize_t get_intr2_fd(struct device *dev,
++		struct device_attribute *attr, char *buf)
++{
++	struct fp_device *fp_dev = &fp;
++
++	if (fp_dev->intr2_side_config == 1 && fp_dev->intr2_AP_pin_enable) {
++		pr_debug("%s -> %d\n", __func__, fp_dev->intr2_state);
++		return scnprintf(buf, PAGE_SIZE, "%i\n", fp_dev->intr2_state);
++	} else {
++		pr_err("intr2 is not enable or config to AP");
++		return -EINVAL;
++	}
++}
++
++static DEVICE_ATTR(intr2, S_IRUSR | S_IWUSR, get_intr2_fd, set_intr2_fd);
++
++#ifndef FP_ULTRA_QCOM
++static ssize_t irq_get(struct device *dev,
++		struct device_attribute *attr, char *buf)
++{
++	struct fp_device *fp_dev = &fp;
++	int irq = gpio_get_value(fp_dev->irq_gpio);
++
++	return scnprintf(buf, PAGE_SIZE, "%i\n", irq);
++}
++
++static ssize_t irq_ack(struct device *dev,
++	       	struct device_attribute *attr,
++		const char *buf, size_t count)
++{
++	struct fp_device *fp_dev = &fp;
++
++	pr_debug("%s %d\n", __func__, fp_dev->irq_num);
++
++	return count;
++}
++
++static DEVICE_ATTR(irq, S_IRUSR | S_IWUSR, irq_get, irq_ack);
++#endif
++
++#ifndef CONFIG_FOD_FINGERPRINT
++static ssize_t get_fingerdown_event(struct device *dev,
++				   struct device_attribute *attr,
++				   char *buf)
++{
++	struct fp_device *fp_dev = &fp;
++
++	return snprintf(buf, PAGE_SIZE, "%d\n", fp_dev->fingerdown);
++}
++
++static ssize_t set_fingerdown_event(struct device *dev,
++				   struct device_attribute *attr,
++				   const char *buf, size_t count)
++{
++	struct fp_device *fp_dev = &fp;
++
++	dev_info(fp_dev->device, "%s -> %s\n", __func__, buf);
++	if (!strncmp(buf, "1", strlen("1"))) {
++		fp_dev->fingerdown = 1;
++		fp_local_time_printk("set fingerdown 1");
++		sysfs_notify(&fp_dev->driver_device->dev.kobj, NULL, "fingerdown");
++	}
++	else if (!strncmp(buf, "0", strlen("0"))) {
++		fp_dev->fingerdown = 0;
++		fp_local_time_printk("set fingerdown 0");
++	}
++	else {
++		fp_local_time_printk("failed to set fingerdown");
++		return -EINVAL;
++	}
++	return count;
++}
++static DEVICE_ATTR(fingerdown, S_IRUSR | S_IWUSR, get_fingerdown_event, set_fingerdown_event);
++#endif
++
++static struct attribute *attributes[] = {
++	&dev_attr_intr2.attr,
++#ifdef FP_ULTRA_QCOM
++	&dev_attr_fingerdown.attr,
++#endif
++#ifdef CONFIG_SIDE_FINGERPRINT
++	&dev_attr_irq.attr,
++	&dev_attr_fingerdown.attr,
++#endif
++#ifdef CONFIG_FOD_FINGERPRINT
++		&dev_attr_irq.attr,
++#endif
++	NULL
++};
++
++static const struct attribute_group attribute_group = {
++	.attrs = attributes,
++};
++
++static irqreturn_t fp_irq(int irq, void *handle)
++{
++	struct fp_device *fp_dev = (struct fp_device *)handle;
++#ifdef CONFIG_SIDE_FINGERPRINT
++	sysfs_notify(&fp_dev->driver_device->dev.kobj, NULL, dev_attr_irq.attr.name);
++#endif
++	fp_acquire_stay_wake_time_ms(fp_dev, WAKELOCK_HOLD_TIME);
++	fp_netlink_send(fp_dev, FP_NETLINK_IRQ);
++	if ((fp_dev->wait_finger_down == true) && (fp_dev->fb_black == 1)) {
++	       	fp_dev->wait_finger_down = false;
++	}
++	return IRQ_HANDLED;
++}
++
++/* -------------------------------------------------------------------- */
++/* file operation function                                              */
++/* -------------------------------------------------------------------- */
++
++static long fp_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
++{
++	struct fp_device *fp_dev = &fp;
++	struct fp_key fp_key;
++	int retval = 0;
++	u8 buf = 0;
++	u8 netlink_route = fp_dev->fp_netlink_num;
++	struct fp_ioc_chip_info info;
++	char vendor_name[10];
++	u_int32_t rst_time[2];
++
++	FUNC_ENTRY();
++	if (_IOC_TYPE(cmd) != FP_IOC_MAGIC)
++		return -EINVAL;
++
++	if (_IOC_DIR(cmd) & _IOC_READ)
++		retval =!access_ok( (void __user *)arg,_IOC_SIZE(cmd));
++	if (retval == 0 && _IOC_DIR(cmd) & _IOC_WRITE)
++		retval =!access_ok((void __user *)arg, _IOC_SIZE(cmd));
++	if (retval)
++		return -EINVAL;
++
++	switch (cmd) {
++		case FP_IOC_INIT:
++			pr_debug( "FP_IOC_INIT ======\n" );
++			if(fp_dev->fp_netlink_num <= 0){
++				pr_err("netlink init fail,check dts config.");
++				retval = -EFAULT;
++				break;
++			}
++			if(fp_dev->fp_netlink_enabled == 0) {
++				retval = fp_netlink_init(fp_dev);
++				if(retval != 0) {
++					break;
++				}
++			}
++			if(copy_to_user((void __user *)arg, (void *)&netlink_route, sizeof(u8))) {
++				retval = -EFAULT;
++				break;
++			}
++			fp_dev->fp_netlink_enabled = 1;
++			break;
++
++		case FP_IOC_EXIT:
++			pr_debug( "FP_IOC_EXIT ======\n" );
++			fp_disable_irq(fp_dev);
++			if(fp_dev->fp_netlink_enabled)
++				fp_netlink_destroy(fp_dev);
++			fp_dev->fp_netlink_enabled = 0;
++			fp_dev->device_available = 0;
++			break; 
++
++		case FP_IOC_ENABLE_IRQ:
++			pr_debug( "FP_IOC_ENABLE_IRQ ======\n" );
++			fp_enable_irq(fp_dev);
++			break;
++
++		case FP_IOC_DISABLE_IRQ:
++			pr_debug( "FP_IOC_DISABLE_IRQ ======\n" );
++			fp_disable_irq(fp_dev);
++			break;
++
++		case FP_IOC_DEV_INFO:
++			pr_debug( "FP_IOC_DEV_INFO ======\n" );
++			if(copy_to_user((char __user *)arg, (char *)fp_dev->vendor_names, 30*sizeof(char))) {
++				pr_debug( "FP_IOC_DEV_INFO failed!\n" );
++				retval = -EFAULT;
++				break;
++			}
++			break;
++
++		case FP_IOC_RESET_PULL_FLAG:
++			pr_debug( "FP_IOC_RESET_PULL_FLAG ======\n" );
++			if(copy_to_user((u_int32_t __user *)arg, (u_int32_t *)fp_dev->rst_pull_flag, 5*sizeof(u_int32_t))) {
++				pr_debug( "FP_IOC_RESET_PULL_FLAG failed!\n" );
++				retval = -EFAULT;
++				break;
++			}
++			break;
++
++		case FP_IOC_INTR2_SIDE_CONFIG:
++			pr_debug( "FP_IOC_INTR2_SIDE_CONFIG ======\n" );
++			pr_debug( "fp_dev->intr2_side_config = %d\n", fp_dev->intr2_side_config);
++			if(copy_to_user((u_int32_t __user *)arg, &fp_dev->intr2_side_config, sizeof(fp_dev->intr2_side_config))) {
++				pr_debug( "FP_IOC_INTR2_SIDE_CONFIG failed!\n" );
++				retval = -EFAULT;
++				break;
++			}
++			break;
++
++		case FP_IOC_INTR2_ELECTRICAL_CONFIG:
++			pr_debug( "FP_IOC_INTR2_ELECTRICAL_CONFIG ======\n" );
++			if(copy_to_user((u_int32_t __user *)arg, (u_int32_t *)fp_dev->intr2_electrical_config, 5*sizeof(u_int32_t))) {
++				pr_debug( "FP_IOC_INTR2_ELECTRICAL_CONFIG failed!\n" );
++				retval = -EFAULT;
++				break;
++			}
++			break;
++
++		case FP_IOC_RESET:
++			pr_debug( "FP_IOC_RESET  ======\n" );
++			if (fp_dev->reset_pin_enable) {
++				fp_hw_reset(fp_dev);
++			} else {
++				retval = -EFAULT;
++				pr_err("reset pin is not init\n");
++			}
++			break;
++
++		case FP_IOC_RESET_TIME_MS:
++			pr_debug( "FP_IOC_RESET_TIME_MS  ======\n" );
++			if (fp_dev->reset_pin_enable) {
++				if(copy_from_user((u_int32_t *)rst_time, (u_int32_t *)arg, 2*sizeof(u_int32_t))) {
++					pr_info("%s: FP_IOC_RESET_TIME_MS failed.\n", __func__);
++					retval = -EFAULT;
++					break;
++				}
++				if (rst_time[0] == 0 || rst_time[1] == 0) {
++					pr_err("FP_IOC_RESET_TIME_MS: low_time or high_time is 0.\n");
++					retval = -EFAULT;
++					break;
++				} else {
++					fp_hw_reset_delay(fp_dev, rst_time[0], rst_time[1]);
++				}
++			} else {
++				retval = -EFAULT;
++				pr_err("reset pin is not init\n");
++			}
++			break;
++
++		case FP_IOC_RESET_OUT_LOW:
++			pr_debug( "FP_IOC_RESET_OUT_LOW  ======\n" );
++			if (fp_dev->reset_pin_enable) {
++				pinctrl_select_state(fp_dev->pinctrl, fp_dev->pins_reset_low);
++			} else {
++				retval = -EFAULT;
++				pr_err("reset pin is not init\n");
++			}
++			break;
++
++		case FP_IOC_ENABLE_POWER:
++			pr_debug( "FP_IOC_ENABLE_POWER ======\n" );
++			if(copy_from_user((char *)vendor_name, (char *)arg, 10*sizeof(char))) {
++				pr_info("%s: FP_IOC_ENABLE_POWER failed.\n", __func__);
++				retval = -EFAULT;
++				break;
++			}
++			if (!strcmp(vendor_name, POWER_LDO_3V3)) {
++				fp_power_on(&fp_dev->vreg_3v3);
++			} else if (!strcmp(vendor_name, POWER_LDO_1V8)) {
++				fp_power_on(&fp_dev->vreg_1v8);
++			} else if (!strcmp(vendor_name, POWER_VDDIO)) {
++				fp_power_on(&fp_dev->vreg_gpio);
++			} else {
++				pr_err("%s is unknown vendor name", vendor_name);
++				retval = -EPERM;
++			}
++			break;
++
++		case FP_IOC_DISABLE_POWER:
++			pr_debug( "FP_IOC_DISABLE_POWER ======\n" );
++			if(copy_from_user((char *)vendor_name, (char *)arg, 10*sizeof(char))) {
++				pr_info("%s: FP_IOC_DISABLE_POWER failed.\n", __func__);
++				retval = -EFAULT;
++				break;
++			}
++			if (!strcmp(vendor_name, "vreg3v3")) {
++				fp_power_off(&fp_dev->vreg_3v3);
++			} else if (!strcmp(vendor_name, "vreg1v8")) {
++				fp_power_off(&fp_dev->vreg_1v8);
++			} else if (!strcmp(vendor_name, "pwr_gpio")) {
++				fp_power_off(&fp_dev->vreg_gpio);
++			} else {
++				pr_err("%s is unknown vendor name", vendor_name);
++				retval = -EPERM;
++			}
++			break;
++
++		case FP_IOC_ENABLE_SPI_CLK:
++			pr_debug( "FP_IOC_ENABLE_SPI_CLK ======\n" );
++#ifdef CONFIG_FP_MTK_PLATFORM
++			pr_debug( "FP_IOC_ENABLE_SPI_CLK ======\n" );
++			fp_spi_clk_enable(fp_dev->driver_device);
++#endif
++			break;
++		case FP_IOC_DISABLE_SPI_CLK:
++			pr_debug( "FP_IOC_DISABLE_SPI_CLK ======\n" );
++#ifdef CONFIG_FP_MTK_PLATFORM
++			pr_debug( "FP_IOC_DISABLE_SPI_CLK ======\n" );
++			fp_spi_clk_disable(fp_dev->driver_device);
++#endif
++			break;
++
++		case FP_IOC_INPUT_KEY_EVENT:
++			pr_debug( "FP_IOC_INPUT_KEY_EVENT ======\n" );
++			if (copy_from_user(&fp_key, (struct fp_key *)arg, sizeof(struct fp_key))) {
++				pr_debug("Failed to copy input key event from user to kernel\n");
++				retval = -EFAULT;
++				break;
++			}
++			fp_kernel_key_input(fp_dev, &fp_key);
++			break;
++
++		case FP_IOC_ENTER_SLEEP_MODE:
++			pr_debug( "FP_IOC_ENTER_SLEEP_MODE ======\n" );
++			break;
++		case FP_IOC_GET_FW_INFO:
++			pr_debug( "FP_IOC_GET_FW_INFO ======\n" );
++			pr_debug( "firmware info  0x%x\n" , buf);
++			if (copy_to_user((void __user *)arg, (void *)&buf, sizeof(u8))) {
++				pr_debug( "Failed to copy data to user\n");
++				retval = -EFAULT;
++			}
++			break;
++
++		case FP_IOC_REMOVE:
++			pr_debug( "FP_IOC_REMOVE ======\n" );
++			break;
++
++		case FP_IOC_CHIP_INFO:
++			pr_debug( "FP_IOC_CHIP_INFO ======\n" );
++			if (copy_from_user(&info, (struct fp_ioc_chip_info *)arg,sizeof(struct fp_ioc_chip_info))) {
++				retval = -EFAULT;
++				break;
++			}
++			pr_debug( " vendor_id 0x%x\n" ,info.vendor_id);
++			pr_debug( " mode 0x%x\n" , info.mode);
++			pr_debug( " operation 0x%x\n" , info.operation);
++			break;
++
++		case FP_IOC_REQUEST_RESOURCE:
++			pr_debug( "FP_IOC_REQUEST_RESOURCE ======\n" );
++			if (!fp_dev->irq_request) {
++				gpio_direction_input(fp_dev->irq_gpio);
++				int ret = request_threaded_irq(fp_dev->irq_num, NULL, fp_irq,
++							IRQF_TRIGGER_RISING |
++							IRQF_ONESHOT, "xiaomi_fp_irq",
++							fp_dev);
++				if (!ret){
++					pr_debug( "irq thread request success!\n");
++					fp_dev->irq_request = true;
++					//fp_disable_irq(fp_dev);
++				} else {
++					retval = -EFAULT;
++					pr_err("irq thread request failed, status = %d\n", ret);
++				}
++			} else {
++				retval = -EFAULT;
++				pr_err("irq thread already request\n");
++			}
++			break;
++
++		case FP_IOC_RELEASE_RESOURCE:
++			pr_debug( "FP_IOC_RELEASE_RESOURCE ======\n" );
++			if (fp_dev->irq_request && fp_dev->irq_num) {
++				fp_disable_irq(fp_dev);
++				free_irq(fp_dev->irq_num, fp_dev);
++				fp_dev->irq_request = false;
++			} else {
++				retval = -EFAULT;
++				pr_err("irq free failed, irq_num = %d\n", fp_dev->irq_num);
++			}
++			break;
++
++#ifdef FP_ULTRA_QCOM
++		case FP_IOC_REQUEST_IPC:
++			pr_debug( "FP_IOC_REQUEST_IPC ======\n" );
++			if (!fp_dev->fw_ipc.work_init) {
++				int ret = setup_ipc_irq(fp_dev);
++				if (ret < 0) {
++					retval = -EFAULT;
++					pr_err("setup_ipc_irq failed.\n");
++					break;
++				}
++				fp_dev->fw_ipc.irq_enabled = false;
++				disable_irq(fp_dev->fw_ipc.irq);
++			} else {
++				retval = -EFAULT;
++				pr_err("fw_ipc thread already request.\n");
++			}
++			break;
++		case FP_IOC_FREE_IPC:
++			pr_debug( "FP_IOC_FREE_IPC ======\n" );
++			if (fp_dev->fw_ipc.work_init) {
++				free_ipc_irq(fp_dev);
++			} else {
++				retval = -EFAULT;
++				pr_err("fw_ipc thread is not request.\n");
++			}
++			break;
++
++		case QBT_ENABLE_IPC:
++			pr_debug( "QBT_ENABLE_IPC ======\n" );
++			if (!fp_dev->fw_ipc.irq_enabled) {
++				enable_irq(fp_dev->fw_ipc.irq);
++				fp_dev->fw_ipc.irq_enabled = true;
++			}
++			break;
++
++		case QBT_DISABLE_IPC:
++			pr_debug( "QBT_DISABLE_IPC ======\n" );
++			if (fp_dev->fw_ipc.irq_enabled) {
++				disable_irq(fp_dev->fw_ipc.irq);
++				fp_dev->fw_ipc.irq_enabled = false;
++				pr_debug("%s: QBT_DISABLE_IPC\n", __func__);
++			}
++			break;
++
++		case QBT_ACQUIRE_WAKELOCK:
++			pr_debug( "QBT_ACQUIRE_WAKELOCK ======\n" );
++			if (atomic_read(&fp_dev->wakelock_acquired) == 0) {
++				pr_debug("Acquiring wakelock\n");
++				fp_acquire_stay_wake(fp_dev);
++			}
++			atomic_inc(&fp_dev->wakelock_acquired);
++			break;
++
++		case QBT_RELEASE_WAKELOCK:
++			pr_debug( "QBT_RELEASE_WAKELOCK ======\n" );
++			if (atomic_read(&fp_dev->wakelock_acquired) == 0)
++				break;
++			if (atomic_dec_and_test(&fp_dev->wakelock_acquired)) {
++				pr_debug("Releasing wakelock\n");
++				fp_release_stay_wake(fp_dev);
++			}
++			break;
++
++		case FP_IOC_DISABLE_INTR2:
++			pr_debug( "FP_IOC_DISABLE_INTR2 ======\n" );
++			if (fp_dev->intr2_side_config == 1 && fp_dev->intr2_AP_pin_enable) {
++				disable_intr2_report(fp_dev);
++			} else {
++				retval = -EINVAL;
++				pr_err("intr2 is not init or config to AP\n");
++			}
++			break;
++
++		case FP_IOC_REQUEST_INTR2:
++			pr_debug( "FP_IOC_REQUEST_INTR2 ======\n" );
++			if (fp_dev->intr2_side_config == 1 && fp_dev->intr2_AP_pin_enable) {
++				int rc = enable_intr2_report(fp_dev);
++				if (rc < 0) {
++					retval = -EFAULT;
++					pr_err("intr2 request fail\n");
++				}
++			} else {
++				retval = -EINVAL;
++				pr_err("intr2 is not init or config to AP\n");
++			}
++			break;
++#endif
++		default:
++			pr_debug( "fp doesn't support this command(%x)\n", cmd);
++			break;
++	}
++
++	return retval;
++}
++
++#ifdef CONFIG_COMPAT
++static long fp_compat_ioctl(struct file *filp, unsigned int cmd,
++			    unsigned long arg)
++{
++	int retval = 0;
++	FUNC_ENTRY();
++	retval = filp->f_op->unlocked_ioctl(filp, cmd, arg);
++	return retval;
++}
++#endif
++
++/* -------------------------------------------------------------------- */
++/* device function							*/
++/* -------------------------------------------------------------------- */
++static int fp_open(struct inode *inode, struct file *filp)
++{
++	struct fp_device *fp_dev = NULL;
++	int status = -ENXIO;
++	int minor_no = -1;
++#ifdef FP_ULTRA_QCOM
++	int rc = 0;
++#endif
++
++	FUNC_ENTRY();
++
++	if (!inode || (!inode->i_cdev && !inode->i_rdev) || !filp) {
++		pr_err("NULL pointer passed\n");
++		return -EINVAL;
++	}
++	minor_no = iminor(inode);
++
++	if (minor_no == MINOR_NUM_MIFP) {
++		mutex_lock(&device_list_lock);
++		list_for_each_entry(fp_dev, &device_list, device_entry) {
++			if (fp_dev->devt == inode->i_rdev) {
++				pr_debug("Found MIFP\n" );
++				status = 0;
++				break;
++			}
++		}
++		mutex_unlock(&device_list_lock);
++
++		if (status == 0) {
++			filp->private_data = fp_dev;
++			nonseekable_open(inode, filp);
++#ifndef XIAOMI_DRM_INTERFACE_WA
++			if (fp_dev->screen_state_wq) {
++				queue_delayed_work(fp_dev->screen_state_wq, &fp_dev->screen_state_dw, 5 * HZ);
++				pr_info("%s:queue_delayed_work\n", __func__);
++			}
++#endif
++		fp_dev->device_available = 1;
++		}
++	}
++
++	else if (minor_no == MINOR_NUM_MIFP_ID) {
++		pr_debug("Found MIFP_ID\n" );
++
++		fp_dev = container_of(inode->i_cdev,
++					struct fp_device, fpid_cdev);
++
++		filp->private_data = fp_dev;
++
++		status = 0;
++	}
++
++#ifdef FP_ULTRA_QCOM
++	else if (minor_no == MINOR_NUM_IPC) {
++		pr_debug("Found QBT_IPC\n" );
++		fp_dev = container_of(inode->i_cdev,
++				struct fp_device, qbt_ipc_cdev);
++
++		filp->private_data = fp_dev;
++		status = 0;
++
++		/* disallowing concurrent opens */
++		if (!atomic_dec_and_test(&fp_dev->ipc_available)) {
++			atomic_inc(&fp_dev->ipc_available);
++			rc = -EBUSY;
++		}
++	}
++#endif
++
++	else {
++		pr_err("Invalid minor number %d\n", minor_no);
++		return -EINVAL;
++	}
++
++	return status;
++}
++
++static int fp_release(struct inode *inode, struct file *filp)
++{
++	struct fp_device *fp_dev = NULL;
++	int minor_no = -1;
++
++	FUNC_ENTRY();
++
++	if (!filp || !filp->private_data || !inode) {
++		pr_err("NULL pointer passed\n");
++		return -EINVAL;
++	}
++
++	fp_dev = filp->private_data;
++	minor_no = iminor(inode);
++
++	if (minor_no == MINOR_NUM_MIFP) {
++		pr_debug("Found MIFP\n" );
++		if (fp_dev->irq_request && fp_dev->irq_num) {
++			fp_disable_irq(fp_dev);
++			free_irq(fp_dev->irq_num, fp_dev);
++			fp_dev->irq_request = false;
++		}
++#ifndef XIAOMI_DRM_INTERFACE_WA
++	if (fp_dev->screen_state_wq) {
++		cancel_delayed_work_sync(&fp_dev->screen_state_dw);
++		pr_info("%s:cancel_delayed_work_sync\n", __func__);
++	}
++#endif
++	fp_dev->device_available = 0;
++	}
++	else if (minor_no == MINOR_NUM_MIFP_ID) {
++		pr_debug("Found MIFP_ID\n" );
++	}
++
++#ifdef FP_ULTRA_QCOM
++	else if (minor_no == MINOR_NUM_IPC) {
++		pr_debug("Found QBT_IPC\n");
++		atomic_inc(&fp_dev->ipc_available);
++		if (fp_dev->fw_ipc.work_init) {
++			free_ipc_irq(fp_dev);
++		}
++
++		if (atomic_read(&fp_dev->wakelock_acquired) != 0) {
++			pr_debug("Releasing wakelock\n");
++			pm_relax(fp_dev->device);
++			atomic_set(&fp_dev->wakelock_acquired, 0);
++		}
++	}
++#endif
++	else {
++		pr_err("Invalid minor number %d\n", minor_no);
++	}
++	return 0;
++}
++
++#ifdef FP_ULTRA_QCOM
++static ssize_t fp_read(struct file *filp, char __user *ubuf,
++		size_t cnt, loff_t *ppos)
++{
++	struct ipc_event fw_event;
++	struct fp_device *fp_dev;
++	wait_queue_head_t *read_wait_queue = NULL;
++	int minor_no = -1;
++	int fifo_len = 0;
++	ssize_t num_bytes = 0;
++
++	if (!filp || !filp->private_data) {
++		pr_err("NULL pointer passed\n");
++		return -EINVAL;
++	}
++	fp_dev = filp->private_data;
++
++	minor_no = iminor(filp->f_path.dentry->d_inode);
++
++	pr_debug("entry with numBytes = %zd, minor_no = %d\n", cnt, minor_no);
++
++	if (minor_no == MINOR_NUM_IPC) {
++		if (cnt < sizeof(fw_event.ev)) {
++			pr_err("Num bytes to read is too small\n");
++			return -EINVAL;
++		}
++		read_wait_queue = &fp_dev->read_wait_queue_ipc;
++	} else {
++		pr_err("Invalid minor number\n");
++		return -EINVAL;
++	}
++
++	fifo_len = get_events_fifo_len_locked(fp_dev, minor_no);
++	while (fifo_len == 0) {
++		if (filp->f_flags & O_NONBLOCK) {
++			pr_debug("fw_events fifo: empty, returning\n");
++			return -EAGAIN;
++		}
++		pr_debug("fw_events fifo: empty, waiting\n");
++		if (wait_event_interruptible(*read_wait_queue,
++				(get_events_fifo_len_locked(
++				fp_dev, minor_no) > 0)))
++			return -ERESTARTSYS;
++		fifo_len = get_events_fifo_len_locked(fp_dev, minor_no);
++	}
++
++	if (minor_no == MINOR_NUM_IPC) {
++		mutex_lock(&fp_dev->ipc_events_mutex);
++		if (!kfifo_get(&fp_dev->ipc_events, &fw_event))
++			pr_err("IPC events fifo: error removing item\n");
++		pr_debug("IPC event %d at minor no %d read at time %lu uS\n",
++				(int)fw_event.ev, minor_no,
++				(unsigned long)ktime_to_us(ktime_get()));
++		num_bytes = copy_to_user(ubuf, &fw_event.ev,
++				sizeof(fw_event.ev));
++		mutex_unlock(&fp_dev->ipc_events_mutex);
++	} else {
++		pr_err("Invalid minor number\n");
++	}
++	if (num_bytes != 0)
++		pr_warn("Could not copy %ld bytes\n", num_bytes);
++	return num_bytes;
++}
++
++static __poll_t fp_poll(struct file *filp,
++	struct poll_table_struct *wait)
++{
++	struct fp_device *fp_dev;
++	__poll_t mask = 0;
++	int minor_no = -1;
++
++	if (!filp || !filp->private_data) {
++		pr_err("NULL pointer passed\n");
++		return -EINVAL;
++	}
++	fp_dev = filp->private_data;
++
++	minor_no = iminor(filp->f_path.dentry->d_inode);
++
++	pr_debug("fp_read enter, minor_no = %d\n", minor_no);
++
++	if (minor_no == MINOR_NUM_IPC) {
++		poll_wait(filp, &fp_dev->read_wait_queue_ipc, wait);
++		if (kfifo_len(&fp_dev->ipc_events) > 0)
++			mask |= (POLLIN | POLLRDNORM);
++	} else {
++		pr_err("Invalid minor number\n");
++		return -EINVAL;
++	}
++
++	return mask;
++}
++#endif
++
++static const struct file_operations fp_fops = {
++	.owner = THIS_MODULE,
++	.open = fp_open,
++	.unlocked_ioctl = fp_ioctl,
++#ifdef CONFIG_COMPAT
++	.compat_ioctl = fp_compat_ioctl,
++#endif
++	.release = fp_release,
++#ifdef FP_ULTRA_QCOM
++	.poll = fp_poll,
++	.read = fp_read,
++#endif
++};
++
++#ifdef FP_ULTRA_QCOM
++int fp_ultra_dev_register(void)
++{
++	struct fp_device *fp_dev = &fp;
++	struct device *device;
++    int status = 0;
++	int ret = 0;
++    FUNC_ENTRY();
++
++	/* qbt_ipc_cdev init and add */
++	cdev_init(&fp_dev->qbt_ipc_cdev, &fp_fops);
++	fp_dev->qbt_ipc_cdev.owner = THIS_MODULE;
++	status = cdev_add(&fp_dev->qbt_ipc_cdev,
++			MKDEV(MAJOR(fp_dev->devt), MINOR_NUM_IPC), 1);
++	if (status) {
++		pr_debug( "Failed to add qbt_ipc_cdev.\n" );
++		goto err_ipc_cdev;
++	}
++
++	/* create qbt_ipc device */
++	device = device_create(fp_dev->class, NULL,
++			       fp_dev->qbt_ipc_cdev.dev, fp_dev,
++			       FP_IPC_DEV_NAME);
++	if (IS_ERR(device)) {
++		ret = PTR_ERR(device);
++		pr_err("ipc device_create failed %d\n", ret);
++		goto err_ipc_dev_create;
++	}
++
++	pr_debug("fp_ultra_dev register success!");
++
++	return 0;
++
++err_ipc_dev_create:
++	cdev_del(&fp_dev->qbt_ipc_cdev);
++
++err_ipc_cdev:
++	pr_debug("fp_ultra_dev register failed = %d!", status);
++    return status;
++}
++
++void fp_ultra_dev_unregister(void)
++{
++	struct fp_device *fp_dev = &fp;
++
++	device_destroy(fp_dev->class, fp_dev->qbt_ipc_cdev.dev);
++	cdev_del(&fp_dev->qbt_ipc_cdev);
++
++	pr_debug("fp_ultra_dev unregister success");
++}
++#endif
++
++static struct fp_key_map maps[] = {
++        {EV_KEY, FP_KEY_INPUT_HOME},
++        {EV_KEY, FP_KEY_INPUT_MENU},
++        {EV_KEY, FP_KEY_INPUT_BACK},
++        {EV_KEY, FP_KEY_INPUT_POWER},
++        {EV_KEY, FP_KEY_DOUBLE_CLICK},
++};
++
++int fp_create_input_device(void)
++{
++	struct fp_device *fp_dev = &fp;
++	int status = 0;
++
++	/*register device within input system. */
++	fp_dev->input = input_allocate_device();
++	if (fp_dev->input == NULL) {
++		pr_debug( "Failed to allocate input device.\n");
++		status = -ENOMEM;
++		goto err_input;
++	}
++
++	fp_dev->input->name = FP_INPUT_NAME;
++	fp_dev->input->id.vendor  = 0x0666;
++	fp_dev->input->id.product = 0x0888;
++
++	for (int i = 0; i < ARRAY_SIZE(maps); i++) {
++		input_set_capability(fp_dev->input, maps[i].type, maps[i].code);
++	}
++
++	if (input_register_device(fp_dev->input)) {
++		pr_debug( "Failed to register input device.\n");
++		status = -ENODEV;
++		goto err_input_2;
++	}
++	return 0;
++
++err_input_2:
++	if (fp_dev->input != NULL) {
++		input_free_device(fp_dev->input);
++		fp_dev->input = NULL;
++	}
++
++err_input:
++	return status;
++}
++
++void fp_free_input_device(void)
++{
++	struct fp_device *fp_dev = &fp;
++
++	if (fp_dev->input != NULL) {
++		input_free_device(fp_dev->input);
++		fp_dev->input = NULL;
++	}
++}
++
++#ifdef CONFIG_FP_MTK_PLATFORM
++static int fp_probe(struct spi_device *driver_device)
++#else
++static int fp_probe(struct platform_device *driver_device)
++#endif
++{
++	struct fp_device *fp_dev = &fp;
++	int status = -EINVAL;
++	int ret = 0;
++	struct device *device;
++	FUNC_ENTRY();
++
++	INIT_LIST_HEAD(&fp_dev->device_entry);
++
++	/* setup fp configurations. */
++	fp_dev->irq_gpio = -EINVAL;
++	fp_dev->irq_enabled = 1;
++	fp_dev->device_available = 0;
++	fp_dev->fb_black = 0;
++	fp_dev->wait_finger_down = false;
++	fp_dev->fp_netlink_enabled = 0;
++	fp_dev->fingerdown = 0;
++	fp_dev->irq_request = false;
++	fp_dev->driver_device = driver_device;
++	fp_dev->intr2_side_config = 0;
++	fp_dev->reset_pin_enable = false;
++	fp_dev->intr2_AP_pin_enable = false;
++	fp_dev->intr1_trigger_high = false;
++	/* config fp power. */
++	fp_power_config(fp_dev);
++	/* get gpio info from dts or defination */
++	status = fp_parse_dts(fp_dev);
++	if (status) {
++		goto err_dts;
++	}
++#ifdef CONFIG_FP_MTK_PLATFORM
++	if (!IS_ERR(fp_dev->pins_int_default)) {
++		pinctrl_select_state(fp_dev->pinctrl, fp_dev->pins_int_default);
++	}
++
++	if (IS_ERR(fp_dev->pins_spiio_spi_mode)) {
++		ret = PTR_ERR(fp_dev->pins_spiio_spi_mode);
++		pr_debug("%s fingerprint pinctrl spiio_spi_mode NULL\n",__func__);
++		return ret;
++	} else {
++		pinctrl_select_state(fp_dev->pinctrl, fp_dev->pins_spiio_spi_mode);
++	}
++#endif
++	/* create class */
++	fp_dev->class = class_create(FP_CLASS_NAME);
++	if (IS_ERR(fp_dev->class)) {
++		pr_debug( "Failed to create class.\n" );
++		status = -ENODEV;
++		goto err_class;
++	}
++	/* get device no */
++	status = alloc_chrdev_region(&fp_dev->devt, 0,1, FP_DEV_NAME);
++	if (status < 0) {
++		pr_debug( "Failed to alloc devt.\n" );
++		goto err_devno;
++	}
++
++	/* cdev init and add */
++	cdev_init(&fp_dev->cdev, &fp_fops);
++	fp_dev->cdev.owner = THIS_MODULE;
++	status = cdev_add(&fp_dev->cdev, MKDEV(MAJOR(fp_dev->devt), MINOR_NUM_MIFP), 1);
++	if (status) {
++		pr_debug( "Failed to add cdev.\n" );
++		goto err_cdev;
++	}
++
++	/* mifp_vendor cdev init and add */
++	cdev_init(&fp_dev->fpid_cdev, &fp_fops);
++	fp_dev->fpid_cdev.owner = THIS_MODULE;
++	status = cdev_add(&fp_dev->fpid_cdev, MKDEV(MAJOR(fp_dev->devt), MINOR_NUM_MIFP_ID), 1);
++	if (status) {
++		pr_debug( "Failed to add fpid cdev.\n" );
++		goto err_fpid_cdev;
++	}
++
++	/* create mifp_vendor device */
++	device = device_create(fp_dev->class, NULL,
++			fp_dev->fpid_cdev.dev, fp_dev,
++			FP_ID_DEV_NAME);
++	if (IS_ERR(device)) {
++		ret = PTR_ERR(device);
++		pr_err("fpid device create failed %d\n", ret);
++		goto err_fpid_device;
++	}
++
++#ifdef FP_ULTRA_QCOM
++	if(fp_ultra_dev_register() != 0) {
++		goto err_register_ultra_dev;
++	}
++#endif
++
++	/* create device */
++	fp_dev->device = device_create(fp_dev->class, &driver_device->dev, fp_dev->devt, fp_dev, FP_DEV_NAME);
++	if (IS_ERR(fp_dev->device)) {
++		pr_debug( "  Failed to create device.\n" );
++		status = -ENODEV;
++		goto err_device;
++	} else {
++		mutex_lock(&device_list_lock);
++		list_add(&fp_dev->device_entry, &device_list);
++		mutex_unlock(&device_list_lock);
++	}
++
++	/* create input device */
++	if(fp_create_input_device() != 0) {
++		goto err_input_device;
++	}
++#ifdef FP_ULTRA_QCOM
++	INIT_KFIFO(fp_dev->ipc_events);
++	init_waitqueue_head(&fp_dev->read_wait_queue_ipc);
++#endif
++	init_waitqueue_head(&fp_dev->fp_wait_queue);
++#ifndef XIAOMI_DRM_INTERFACE_WA
++	fp_dev->screen_state_wq = create_singlethread_workqueue("screen_state_wq");
++	if (fp_dev->screen_state_wq){
++		INIT_DELAYED_WORK(&fp_dev->screen_state_dw, fp_register_panel_notifier_work);
++	}
++#endif
++	/* netlink interface init */
++	status = fp_netlink_init(fp_dev);
++	if (status == -1) {
++		goto err_netlink;
++	}
++	fp_dev->fp_netlink_enabled = 1;
++	/* register fp wakeup source */
++	fp_dev->wakesrc = wakeup_source_register(&fp_dev->driver_device->dev, "fp_wakesrc");
++	if (fp_dev->wakesrc == NULL) {
++		pr_err("fp wakeup source register failed\n");
++	}
++#ifndef CONFIG_SIDE_FINGERPRINT
++	if (device_may_wakeup(fp_dev->device)) {
++		pr_debug("device_may_wakeup\n");
++		disable_irq_wake(fp_dev->irq_num);
++	}
++	pr_debug("Is FOD project\n");
++#else
++	enable_irq_wake(fp_dev->irq_num);
++	pr_debug("Is sidecap fingerprint project\n");
++#endif
++	status = sysfs_create_group(&fp_dev->driver_device->dev.kobj, &attribute_group);
++	if (status) {
++		pr_debug("could not create sysfs\n");
++	}
++#ifdef FP_ULTRA_QCOM
++	xiaomifp_evdev_init(fp_dev);
++#endif
++	pr_debug( "fp probe success" );
++	FUNC_EXIT();
++	return 0;
++
++err_netlink:
++	fp_free_input_device();
++
++err_input_device:
++	device_destroy(fp_dev->class, fp_dev->devt);
++	list_del(&fp_dev->device_entry);
++
++err_device:
++#ifdef FP_ULTRA_QCOM
++	fp_ultra_dev_unregister();
++
++err_register_ultra_dev:
++#endif
++	device_destroy(fp_dev->class, fp_dev->fpid_cdev.dev);
++
++err_fpid_device:
++	cdev_del(&fp_dev->fpid_cdev);
++
++err_fpid_cdev:
++	cdev_del(&fp_dev->cdev);
++
++err_cdev:
++	unregister_chrdev_region(fp_dev->devt, 1);
++
++err_devno:
++	class_destroy(fp_dev->class);
++
++err_class:
++#ifdef CONFIG_FP_MTK_PLATFORM
++	fp_spi_clk_disable(fp_dev->driver_device);
++#endif
++
++err_dts:
++	fp_dev->driver_device = NULL;
++	fp_dev->device_available = 0;
++	pr_debug( "fp probe fail\n" );
++	FUNC_EXIT();
++	return status;
++}
++
++#ifdef CONFIG_FP_MTK_PLATFORM
++static int fp_remove(struct spi_device *driver_device)
++#else
++static void fp_remove(struct platform_device *driver_device)
++#endif
++{
++	struct fp_device *fp_dev = &fp;
++	FUNC_ENTRY();
++	/* unregister fp wakeup source */
++	wakeup_source_unregister(fp_dev->wakesrc);
++	fp_dev->wakesrc = NULL;
++	/* make sure ops on existing fds can abort cleanly */
++	if (fp_dev->irq_num) {
++		free_irq(fp_dev->irq_num, fp_dev);
++		fp_dev->irq_enabled = 0;
++		fp_dev->irq_num = 0;
++	}
++	fp_dev->device_available = 0;
++
++#ifndef XIAOMI_DRM_INTERFACE_WA
++	if (fp_dev->screen_state_wq) {
++		destroy_workqueue(fp_dev->screen_state_wq);
++	}
++
++	if (prim_panel && !IS_ERR(cookie)) {
++		panel_event_notifier_unregister(cookie);
++	} else {
++		pr_err("%s:prim_panel_event_notifier_unregister falt\n", __func__);
++	}
++#if IS_ENABLED(CONFIG_FP_HAVE_MULTI_SCREEN)
++	if (sec_panel && !IS_ERR(cookie_sec)) {
++		panel_event_notifier_unregister(cookie_sec);
++	} else {
++		pr_err("%s:sec_panel_event_notifier_unregister falt\n", __func__);
++	}
++#endif
++#endif
++
++	fp_free_input_device();
++	fp_netlink_destroy(fp_dev);
++	fp_dev->fp_netlink_enabled = 0;
++#ifdef FP_ULTRA_QCOM
++	fp_ultra_dev_unregister();
++	fp_dev->fw_ipc.work_init = false;
++#endif
++	cdev_del(&fp_dev->fpid_cdev);
++	device_destroy(fp_dev->class, fp_dev->fpid_cdev.dev);
++	cdev_del(&fp_dev->cdev);
++	device_destroy(fp_dev->class, fp_dev->devt);
++	list_del(&fp_dev->device_entry);
++
++	unregister_chrdev_region(fp_dev->devt, 1);
++	class_destroy(fp_dev->class);
++#ifdef CONFIG_FP_MTK_PLATFORM
++	if (!IS_ERR(fp_dev->pins_spiio_spi_mode)) {
++		pinctrl_select_state(fp_dev->pinctrl, fp_dev->pins_spiio_gpio_mode);
++	}
++	if (!IS_ERR(fp_dev->pins_reset_low)) {
++		pinctrl_select_state(fp_dev->pinctrl, fp_dev->pins_reset_low);
++	}
++	if (!IS_ERR(fp_dev->pins_int_default)) {
++		pinctrl_select_state(fp_dev->pinctrl, fp_dev->pins_int_default);
++	}
++#endif
++	fp_dev->driver_device = NULL;
++#ifdef FP_ULTRA_QCOM
++	xiaomifp_evdev_remove();
++#endif
++	FUNC_EXIT();
++}
++
++static int fp_suspend(struct platform_device *pdev, pm_message_t state)
++{
++	struct fp_device *fp_dev = &fp;
++	/*
++	 * Returning an error code if driver currently making a TZ call.
++	 * Note: The purpose of this driver is to ensure that the clocks are on
++	 * while making a TZ call. Hence the clock check to determine if the
++	 * driver will allow suspend to occur.
++	 */
++	if (!mutex_trylock(&device_list_lock))
++		return -EBUSY;
++	else {
++#ifdef FP_ULTRA_QCOM
++		if (fp_dev->fw_ipc.work_init) {
++			if (fp_dev->fw_ipc.irq_enabled) {
++				enable_irq_wake(fp_dev->fw_ipc.irq);
++				pr_debug("enable IPC irq wake\n");
++			}
++		}
++#endif
++		if (fp_dev->irq_request) {
++			if (fp_dev->irq_enabled) {
++				enable_irq_wake(fp_dev->irq_num);
++				pr_debug("enable irq wake\n");
++			}
++		}
++	}
++
++	mutex_unlock(&device_list_lock);
++
++	return 0;
++}
++
++static int fp_resume(struct platform_device *pdev)
++{
++	struct fp_device *fp_dev = &fp;
++
++#ifdef FP_ULTRA_QCOM
++	if (fp_dev->fw_ipc.work_init) {
++		if (fp_dev->fw_ipc.irq_enabled) {
++			disable_irq_wake(fp_dev->fw_ipc.irq);
++			pr_debug("disable IPC irq wake\n");
++		}
++	}
++#endif
++	if (fp_dev->irq_request) {
++		if (fp_dev->irq_enabled) {
++			disable_irq_wake(fp_dev->irq_num);
++			pr_debug("disable irq wake\n");
++		}
++	}
++	return 0;
++}
++
++static const struct of_device_id fp_of_match[] = {
++	{.compatible = DRIVER_COMPATIBLE,},
++	{},
++};
++MODULE_DEVICE_TABLE(of, fp_of_match);
++
++#ifdef CONFIG_FP_MTK_PLATFORM
++static struct spi_driver fp_spi_driver = {
++#else
++static struct platform_driver fp_platform_driver = {
++#endif
++	.driver = {
++		   .name = FP_DEV_NAME,
++		   .owner = THIS_MODULE,
++		   .of_match_table = fp_of_match,
++		   },
++	.probe = fp_probe,
++	.remove_new	= fp_remove,
++	.resume = fp_resume,
++	.suspend = fp_suspend,
++};
++
++/*-------------------------------------------------------------------------*/
++static int __init fp_init(void)
++{
++	int status = 0;
++	FUNC_ENTRY();
++#ifdef CONFIG_FP_MTK_PLATFORM
++	status = spi_register_driver(&fp_spi_driver);
++#else
++	status = platform_driver_register(&fp_platform_driver);
++#endif
++	if (status < 0) {
++		pr_debug( "Failed to register fp driver.\n");
++		return -EINVAL;
++	}
++	FUNC_EXIT();
++	return status;
++}
++
++module_init(fp_init);
++
++static void __exit fp_exit(void)
++{
++	FUNC_ENTRY();
++#ifdef CONFIG_FP_MTK_PLATFORM
++	spi_unregister_driver(&fp_spi_driver);
++#else
++	platform_driver_unregister(&fp_platform_driver);
++#endif
++	FUNC_EXIT();
++}
++
++module_exit(fp_exit);
++
++MODULE_AUTHOR("xiaomi");
++MODULE_DESCRIPTION("Xiaomi Fingerprint driver");
++MODULE_LICENSE("GPL");
++MODULE_ALIAS("xiaomi-fp");
+diff --git a/drivers/input/fingerprint/mi_fp/fp_driver.h b/drivers/input/fingerprint/mi_fp/fp_driver.h
+new file mode 100644
+index 0000000..6631c32
+--- /dev/null
++++ b/drivers/input/fingerprint/mi_fp/fp_driver.h
+@@ -0,0 +1,314 @@
++#ifndef FP_DRIVER_H
++#define FP_DRIVER_H
++
++/**************************debug******************************/
++#define DEBUG
++#define pr_fmt(fmt) "xiaomi-fp %s: " fmt, __func__
++#define FUNC_ENTRY() pr_debug(" enter\n")
++#define FUNC_EXIT() pr_debug(" exit\n")
++
++#include <linux/types.h>
++#include <linux/netlink.h>
++#include <linux/cdev.h>
++#include <linux/input.h>
++#include <linux/device.h>
++#include <linux/mutex.h>
++#include <linux/io.h>
++#include <linux/gpio.h>
++#include <linux/fb.h>
++#include <linux/interrupt.h>
++#include <linux/types.h>
++#include <linux/module.h>
++#include <linux/init.h>
++#include <asm/atomic.h>
++#include <linux/timer.h>
++#include <linux/input.h>
++#include <linux/version.h>
++#include <linux/rtc.h>
++#include <linux/time.h>
++#include <linux/kfifo.h>
++
++
++// #define XIAOMI_DRM_INTERFACE_WA
++#include <linux/notifier.h>
++
++#include <linux/of.h>
++#include <linux/of_irq.h>
++#include <linux/of_gpio.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++
++#ifdef CONFIG_COMPAT
++#include <linux/compat.h>
++#endif
++
++#ifdef CONFIG_FP_MTK_PLATFORM
++#else
++#include <linux/clk.h>
++#endif
++
++#include <net/sock.h>
++#include <linux/spi/spi.h>
++#include <linux/spi/spidev.h>
++#include <linux/pinctrl/consumer.h>
++
++#include <linux/of_address.h>
++
++#include  <linux/regulator/consumer.h>
++
++#ifndef XIAOMI_DRM_INTERFACE_WA
++#include <linux/workqueue.h>
++#include <linux/soc/qcom/panel_event_notifier.h>
++#endif
++#include <linux/poll.h>
++
++#ifndef CONFIG_SIDE_FINGERPRINT
++#ifndef CONFIG_FOD_FINGERPRINT
++#define FP_ULTRA_QCOM
++#endif
++#endif
++
++#ifdef FP_ULTRA_QCOM
++#include "fp_ultra.h"
++#endif
++
++#define DTS_VOlT_REGULATER_3V3          "fp_3v3_vreg"
++#define DTS_VOlT_REGULATER_1V8          "fp_1v8_vreg"
++#define DTS_VOlT_REGULATER_GPIO         "xiaomi,gpio_pwr"
++
++#define POWER_LDO_3V3   "vreg3v3"
++#define POWER_LDO_1V8   "vreg1v8"
++#define POWER_VDDIO     "pwr_gpio"
++
++#define FP_RESET_DEFAULT_TIME   10
++
++#define FP_KEY_INPUT_HOME		KEY_HOME
++#define FP_KEY_INPUT_MENU		KEY_MENU
++#define FP_KEY_INPUT_BACK		KEY_BACK
++#define FP_KEY_INPUT_POWER		KEY_POWER
++#define FP_KEY_INPUT_CAMERA		KEY_CAMERA
++#define FP_KEY_INPUT_KPENTER    KEY_KPENTER
++#define FP_KEY_DOUBLE_CLICK     BTN_C
++
++enum fp_cdev_minor {
++	MINOR_NUM_MIFP = 0,
++	MINOR_NUM_MIFP_ID = 1,
++	MINOR_NUM_IPC = 2,
++};
++
++typedef enum fp_key_event {
++	FP_KEY_NONE = 0,
++	FP_KEY_HOME,
++	FP_KEY_POWER,
++	FP_KEY_MENU,
++	FP_KEY_BACK,
++	FP_KEY_CAMERA,
++	FP_KEY_HOME_DOUBLE_CLICK,
++} fp_key_event_t;
++
++struct fp_key {
++	enum fp_key_event key;
++	uint32_t value;		/* key down = 1, key up = 0 */
++};
++
++struct fp_key_map {
++	unsigned int type;
++	unsigned int code;
++};
++
++enum fp_netlink_cmd {
++	FP_NETLINK_TEST = 0,
++	FP_NETLINK_IRQ = 1,
++	FP_NETLINK_SCREEN_OFF,
++	FP_NETLINK_SCREEN_ON,
++};
++
++struct fp_ioc_chip_info {
++	u8 vendor_id;
++	u8 mode;
++	u8 operation;
++	u8 reserved[5];
++};
++
++
++/**********************IO Magic**********************/
++#define FP_IOC_MAGIC	         'g'
++#define FP_IOC_INIT			     _IOR(FP_IOC_MAGIC, 0, u8)
++#define FP_IOC_EXIT			     _IO(FP_IOC_MAGIC, 1)
++#define FP_IOC_RESET			 _IO(FP_IOC_MAGIC, 2)
++
++#define FP_IOC_ENABLE_IRQ		 _IO(FP_IOC_MAGIC, 3)
++#define FP_IOC_DISABLE_IRQ		 _IO(FP_IOC_MAGIC, 4)
++
++#define FP_IOC_ENABLE_SPI_CLK    _IOW(FP_IOC_MAGIC, 5, uint32_t)
++#define FP_IOC_DISABLE_SPI_CLK	 _IO(FP_IOC_MAGIC, 6)
++
++#define FP_IOC_ENABLE_POWER		 _IOW(FP_IOC_MAGIC, 7, char)
++#define FP_IOC_DISABLE_POWER	 _IOW(FP_IOC_MAGIC, 8, char)
++
++#define FP_IOC_INPUT_KEY_EVENT	 _IOW(FP_IOC_MAGIC, 9, struct fp_key)
++
++/* fp sensor has change to sleep mode while screen off */
++#define FP_IOC_ENTER_SLEEP_MODE	 _IO(FP_IOC_MAGIC, 10)
++#define FP_IOC_GET_FW_INFO		 _IOR(FP_IOC_MAGIC, 11, u8)
++#define FP_IOC_REMOVE			 _IO(FP_IOC_MAGIC, 12)
++#define FP_IOC_CHIP_INFO		 _IOW(FP_IOC_MAGIC, 13, struct fp_ioc_chip_info)
++
++#define FP_IOC_MAXNR    		 19	/* THIS MACRO IS NOT USED NOW... */
++
++#define QBT_SEND_KEY_EVENT	 _IO(FP_IOC_MAGIC, 21)
++#define QBT_ENABLE_IPC	 _IO(FP_IOC_MAGIC, 22)
++#define QBT_DISABLE_IPC	 _IO(FP_IOC_MAGIC, 23)
++#define QBT_CONFIGURE_TOUCH_FD	 _IO(FP_IOC_MAGIC, 26)
++#define QBT_ACQUIRE_WAKELOCK	 _IO(FP_IOC_MAGIC, 27)
++#define QBT_RELEASE_WAKELOCK	 _IO(FP_IOC_MAGIC, 28)
++
++#define FP_IOC_REQUEST_IPC           _IO(FP_IOC_MAGIC, 32)
++#define FP_IOC_FREE_IPC              _IO(FP_IOC_MAGIC, 33)
++#define FP_IOC_DISABLE_INTR2         _IO(FP_IOC_MAGIC, 36)
++#define FP_IOC_REQUEST_RESOURCE      _IO(FP_IOC_MAGIC, 37)
++#define FP_IOC_RELEASE_RESOURCE      _IO(FP_IOC_MAGIC, 38)
++#define FP_IOC_REQUEST_INTR2         _IO(FP_IOC_MAGIC, 39)
++#define FP_IOC_DEV_INFO              _IOR(FP_IOC_MAGIC, 40, char)
++#define FP_IOC_RESET_OUT_LOW         _IO(FP_IOC_MAGIC, 41)
++#define FP_IOC_REGULATOR_ENABLE_PWM     _IO(FP_IOC_MAGIC, 42)
++#define FP_IOC_REGULATOR_DISABLE_PWM    _IO(FP_IOC_MAGIC, 43)
++#define FP_IOC_RESET_TIME_MS            _IOW(FP_IOC_MAGIC, 44, uint32_t)
++#define FP_IOC_RESET_PULL_FLAG          _IOR(FP_IOC_MAGIC, 45, uint32_t)
++#define FP_IOC_INTR2_SIDE_CONFIG        _IOR(FP_IOC_MAGIC, 46, uint32_t)
++#define FP_IOC_INTR2_ELECTRICAL_CONFIG  _IOR(FP_IOC_MAGIC, 47, uint32_t)
++
++#define DRIVER_COMPATIBLE "xiaomi,xiaomi-fp"
++
++struct fp_position {
++	bool enable;
++	bool reqIntr2;
++	int x1,x2,y1,y2;
++	int TRACKING_ID[32];
++	int SLOT_CUR;
++	u_int32_t SLOT_MAP;
++	unsigned int location[5];
++	int touch_x[32];
++	int touch_y[32];
++};
++
++struct fp_vreg {
++	bool enable;
++	bool IsGpio;
++	struct regulator *mRegulator;
++	signed mPwrGpio;
++};
++
++struct fp_device {
++	dev_t devt;
++	struct cdev cdev;
++	struct cdev fpid_cdev;  //mfpca open device, read chip-id ioctl
++	struct device *device;
++	struct class *class;
++	struct list_head device_entry;
++#ifdef CONFIG_FP_MTK_PLATFORM
++	struct spi_device *driver_device;
++#else
++	struct platform_device *driver_device;
++#endif
++
++	struct workqueue_struct *screen_state_wq;
++	struct wakeup_source *wakesrc;
++	struct delayed_work screen_state_dw;
++	struct input_dev *input;
++	struct notifier_block notifier;
++	const char *vendor_names;
++	char device_available;
++	char fb_black;
++	char wait_finger_down;
++	u_int32_t  fp_netlink_num;
++	int  fp_netlink_enabled;
++	int  fp_poll_have_data;
++	int  fingerdown;
++	wait_queue_head_t fp_wait_queue;
++	u_int32_t rst_high_delay;
++	u_int32_t rst_low_delay;
++	u_int32_t rst_pull_flag[5];  // 0:disable  1:enble
++	bool reset_pin_enable;
++	bool intr2_AP_pin_enable;
++	u_int8_t intr2_state;
++	u_int32_t intr2_side_config; // 0:none  1:AP side  2:TIC side
++	unsigned int intr2_electrical_config[5]; // 0:none 1:low electrical, 2:high electrical
++	spinlock_t intr2_events_lock;
++	bool intr1_trigger_high;
++/**************************Pin******************************/
++	signed irq_gpio;
++	int irq_num;
++	int irq_enabled;
++	bool irq_request;
++	struct fp_vreg vreg_3v3;
++	struct fp_vreg vreg_1v8;
++	struct fp_vreg vreg_gpio;
++	struct pinctrl *pinctrl;
++	struct pinctrl_state *pins_int_default;
++	struct pinctrl_state *pins_int_pulldown;
++	struct pinctrl_state *pins_spiio_spi_mode;
++	struct pinctrl_state *pins_spiio_gpio_mode;
++	struct pinctrl_state *pins_reset_high;
++	struct pinctrl_state *pins_reset_low;
++	struct pinctrl_state *pins_intr2_high;
++	struct pinctrl_state *pins_intr2_low;
++/**************************Pin******************************/
++
++/**************************CONFIG_MTK_PLATFORM******************************/
++#ifdef CONFIG_FP_MTK_PLATFORM
++	struct pinctrl_state *pins_miso_spi, *pins_miso_pullhigh,
++	    *pins_miso_pulllow;
++	struct pinctrl_state *pins_spi_cs;
++#ifndef CONFIG_SPI_MT65XX_MODULE
++	struct mt_chip_conf spi_mcc;
++#endif
++	spinlock_t spi_lock;
++#endif
++/**************************CONFIG_MTK_PLATFORM******************************/
++/**************************CONFIG_QCOM_ULTRA******************************/
++#ifdef FP_ULTRA_QCOM
++	atomic_t	ipc_available;
++	atomic_t    wakelock_acquired;
++	struct fw_ipc_info	fw_ipc;
++	struct cdev qbt_ipc_cdev;
++	struct mutex	mutex;
++	struct mutex	ipc_events_mutex;
++	DECLARE_KFIFO(ipc_events, struct ipc_event, MAX_FW_EVENTS);
++	wait_queue_head_t read_wait_queue_ipc;
++	struct fp_position position;
++#endif
++/**************************CONFIG_QCOM_ULTRA******************************/
++};
++/**********************function defination**********************/
++
++/*fp_netlink function*/
++/*#define FP_NETLINK_ROUTE 29	for GF test temporary, need defined in include/uapi/linux/netlink.h */
++
++void fp_netlink_send(struct fp_device *fp_dev, const int command);
++void fp_netlink_recv(struct sk_buff *__skb);
++int fp_netlink_init(struct fp_device *fp_dev);
++int fp_netlink_destroy(struct fp_device *fp_dev);
++
++/*fp_platform function refererce */
++int fp_parse_dts(struct fp_device *fp_dev);
++int fp_power_on(struct fp_vreg *vreg);
++int fp_power_off(struct fp_vreg *vreg);
++void fp_power_config(struct fp_device *fp_dev);
++void fp_hw_reset(struct fp_device *fp_dev);
++void fp_hw_reset_delay(struct fp_device *fp_dev, u_int32_t rst_low_delay, u_int32_t rst_high_delay);
++void fp_enable_irq(struct fp_device *fp_dev);
++void fp_disable_irq(struct fp_device *fp_dev);
++void fp_kernel_key_input(struct fp_device *fp_dev, struct fp_key *fp_key);
++void fp_local_time_printk(const char *format, ...);
++void fp_acquire_stay_wake_time_ms(struct fp_device *fp_dev, unsigned int msec);
++void fp_acquire_stay_wake(struct fp_device *fp_dev);
++void fp_release_stay_wake(struct fp_device *fp_dev);
++
++#ifdef FP_ULTRA_QCOM
++/*fp_input function refererce */
++int xiaomifp_evdev_init(struct fp_device *fp_dev);
++void xiaomifp_evdev_remove(void);
++#endif
++
++#endif /* FP_DRIVER_H */
+diff --git a/drivers/input/fingerprint/mi_fp/fp_input.c b/drivers/input/fingerprint/mi_fp/fp_input.c
+new file mode 100644
+index 0000000..95bc438
+--- /dev/null
++++ b/drivers/input/fingerprint/mi_fp/fp_input.c
+@@ -0,0 +1,167 @@
++#include "fp_driver.h"
++#include <linux/input.h>
++
++
++#define	SET_BIT(x, bit)		(x |= (1 << bit))
++#define	CLEAR_BIT(x, bit)	(x &= ~(1 << bit))
++
++#ifdef FP_ULTRA_QCOM
++static struct fp_device *fp_dev;
++
++static void xiaomifp_intr2_operation(int SLOT_CUR, int code)
++{
++	int Touch_X = fp_dev->position.touch_x[SLOT_CUR];
++	int Touch_Y = fp_dev->position.touch_y[SLOT_CUR];
++	int TRACKING_ID = fp_dev->position.TRACKING_ID[SLOT_CUR];
++
++	// fp_local_time_printk("intr2 operation:SLOT_CUR: %d, touch_x:%d, touch_y:%d, TRACKING_ID:%d, code:%d", SLOT_CUR, Touch_X, Touch_Y, TRACKING_ID, code);
++
++	if (code == ABS_MT_TRACKING_ID) {
++		if (TRACKING_ID == -1) {
++			CLEAR_BIT(fp_dev->position.SLOT_MAP, SLOT_CUR);
++		}
++	}
++
++	if (code == SYN_REPORT) {
++		if (TRACKING_ID > 0) {
++			if (Touch_X > fp_dev->position.x1 &&  Touch_X < fp_dev->position.x2
++				&& Touch_Y > fp_dev->position.y1 && Touch_Y < fp_dev->position.y2) {
++				SET_BIT(fp_dev->position.SLOT_MAP, SLOT_CUR);
++			} else {
++				CLEAR_BIT(fp_dev->position.SLOT_MAP, SLOT_CUR);
++			}
++		}
++		// fp_local_time_printk("intr2 operation:SLOT_MAP: %d", fp_dev->position.SLOT_MAP);
++		spin_lock(&fp_dev->intr2_events_lock);
++		if (fp_dev->position.SLOT_MAP == 0 && fp_dev->intr2_AP_pin_enable) {
++			fp_local_time_printk("input_event: intr2 output low");
++			pinctrl_select_state(fp_dev->pinctrl, fp_dev->pins_intr2_low);
++			fp_dev->intr2_state = 0;
++		}
++		if (fp_dev->position.SLOT_MAP > 0 && fp_dev->intr2_AP_pin_enable) {
++			fp_local_time_printk("input_event: intr2 output high");
++			pinctrl_select_state(fp_dev->pinctrl, fp_dev->pins_intr2_high);
++			fp_dev->intr2_state = 1;
++		}
++		spin_unlock(&fp_dev->intr2_events_lock);
++	}
++}
++
++
++static void xiaomifp_input_event(struct input_handle *handle,
++		unsigned int type, unsigned int code, int value)
++{
++	if (type == EV_ABS) {
++		if (code == ABS_MT_SLOT) {
++			fp_dev->position.SLOT_CUR = value;
++		} else {
++			if (code == ABS_MT_POSITION_X) {
++				fp_dev->position.touch_x[fp_dev->position.SLOT_CUR] = (value/100);
++			}
++			if (code == ABS_MT_POSITION_Y) {
++				fp_dev->position.touch_y[fp_dev->position.SLOT_CUR] = (value/100);
++			}
++			if (code == ABS_MT_TRACKING_ID) {
++				fp_dev->position.TRACKING_ID[fp_dev->position.SLOT_CUR] = value;
++			}
++		}
++	}
++	if (fp_dev->position.enable && ((code == ABS_MT_TRACKING_ID) || (code == SYN_REPORT))) {
++		xiaomifp_intr2_operation(fp_dev->position.SLOT_CUR, code);
++	}
++}
++
++static int xiaomifp_input_connect(struct input_handler *handler,
++		struct input_dev *dev, const struct input_device_id *id)
++{
++	struct input_handle *handle;
++	int error;
++
++	pr_debug("enter");
++
++	handle = kzalloc(sizeof(struct input_handle), GFP_KERNEL);
++	if (!handle)
++		return -ENOMEM;
++
++	handle->dev = dev;
++	handle->handler = handler;
++	handle->name = "xiaomifp";
++
++	error = input_register_handle(handle);
++	if (error) {
++		pr_debug("input_register_handle fail");
++		goto err2;
++	}
++
++	error = input_open_device(handle);
++	if (error) {
++		pr_debug("input_open_device fail");
++		goto err1;
++	}
++
++	return 0;
++err1:
++	input_unregister_handle(handle);
++err2:
++	kfree(handle);
++	handle = NULL;
++	return error;
++}
++
++static void xiaomifp_input_disconnect(struct input_handle *handle)
++{
++	input_close_device(handle);
++	input_unregister_handle(handle);
++	kfree(handle);
++	handle = NULL;
++}
++
++static const struct input_device_id xiaomifp_ids[] = {
++	/* multi-touch touchscreen */
++	{
++		.flags = INPUT_DEVICE_ID_MATCH_EVBIT |
++			INPUT_DEVICE_ID_MATCH_ABSBIT,
++		.evbit = { BIT_MASK(EV_ABS) },
++		.absbit = { [BIT_WORD(ABS_MT_POSITION_X)] =
++			BIT_MASK(ABS_MT_POSITION_X) |
++			BIT_MASK(ABS_MT_POSITION_Y)
++		},
++	},
++	{ },
++};
++
++static struct input_handler xiaomifp_input_handler = {
++	.event		= xiaomifp_input_event,
++	.connect	= xiaomifp_input_connect,
++	.disconnect	= xiaomifp_input_disconnect,
++	.name		= "xiaomi-fp",
++	.id_table	= xiaomifp_ids,
++};
++
++int xiaomifp_evdev_init(struct fp_device *_fp_dev)
++{
++	int ret;
++	fp_dev = _fp_dev;
++	ret = input_register_handler(&xiaomifp_input_handler);
++	if (ret == 0) {
++		pr_debug("input_register_handler success!");
++	}
++	fp_dev->position.enable = false;
++	fp_dev->position.x1 = fp_dev->position.location[0];
++	fp_dev->position.y1 = fp_dev->position.location[1];
++	fp_dev->position.x2 = fp_dev->position.location[2];
++	fp_dev->position.y2 = fp_dev->position.location[3];
++	fp_dev->position.SLOT_MAP = 0;
++	fp_dev->position.SLOT_CUR = 0;
++	memset(fp_dev->position.TRACKING_ID, 0, sizeof(int) * 32);
++	memset(fp_dev->position.touch_x, 0, sizeof(int) * 32);
++	memset(fp_dev->position.touch_y, 0, sizeof(int) * 32);
++	pr_debug("sensorLocation:%d,%d,%d,%d\n",fp_dev->position.x1, fp_dev->position.y1, fp_dev->position.x2, fp_dev->position.y2);
++	return ret;
++}
++
++void xiaomifp_evdev_remove(void)
++{
++	input_unregister_handler(&xiaomifp_input_handler);
++}
++#endif
+diff --git a/drivers/input/fingerprint/mi_fp/fp_netlink.c b/drivers/input/fingerprint/mi_fp/fp_netlink.c
+new file mode 100644
+index 0000000..796ae9c
+--- /dev/null
++++ b/drivers/input/fingerprint/mi_fp/fp_netlink.c
+@@ -0,0 +1,101 @@
++#include "fp_driver.h"
++/* -------------------------------------------------------------------- */
++/* netlink functions                                                    */
++/* -------------------------------------------------------------------- */
++
++/* for netlink use */
++#define MAX_NL_MSG_LEN 16
++int pid = -1;
++static struct sock *nl_sk;
++void fp_netlink_send(struct fp_device *fp_dev, const int command)
++{
++	struct nlmsghdr *nlh = NULL;
++	struct sk_buff *skb = NULL;
++	int ret;
++
++	fp_local_time_printk("enter, send command %d\n", command);
++	if (NULL == nl_sk) {
++		pr_debug( "invalid socket\n");
++		return;
++	}
++
++	if (0 == pid) {
++		pr_debug( "invalid native process pid\n");
++		return;
++	}
++
++	/*alloc data buffer for sending to native */
++	/*malloc data space at least 1500 bytes, which is ethernet data length */
++	skb = alloc_skb(MAX_NL_MSG_LEN, GFP_ATOMIC);
++	if (skb == NULL) {
++		return;
++	}
++
++	nlh = nlmsg_put(skb, 0, 0, 0, MAX_NL_MSG_LEN, 0);
++	if (!nlh) {
++		pr_debug("nlmsg_put failed\n");
++		kfree_skb(skb);
++		return;
++	}
++
++	NETLINK_CB(skb).portid = 0;
++	NETLINK_CB(skb).dst_group = 0;
++
++	*(char *)NLMSG_DATA(nlh) = command;
++	ret = netlink_unicast(nl_sk, skb, pid, MSG_DONTWAIT);
++	if (ret == 0) {
++		pr_debug("send failed\n");
++		return;
++	}
++}
++
++void fp_netlink_recv(struct sk_buff *__skb)
++{
++	struct sk_buff *skb = NULL;
++	struct nlmsghdr *nlh = NULL;
++	char str[128];
++	FUNC_ENTRY();
++	skb = skb_get(__skb);
++	if (skb == NULL) {
++		pr_debug("skb_get return NULL\n");
++		return;
++	}
++
++	/* presume there is 5byte payload at leaset */
++	if (skb->len >= NLMSG_SPACE(0)) {
++		nlh = nlmsg_hdr(skb);
++		memcpy(str, NLMSG_DATA(nlh), sizeof(str));
++		pid = nlh->nlmsg_pid;
++		pr_debug( "pid: %d, msg: %s\n", pid,str);
++	} else {
++		pr_debug("[not enough data length\n");
++	}
++	kfree_skb(skb);
++}
++
++int fp_netlink_init(struct fp_device *fp_dev)
++{
++	struct netlink_kernel_cfg cfg;
++	memset(&cfg, 0, sizeof(struct netlink_kernel_cfg));
++	cfg.input = fp_netlink_recv;
++	pr_debug("netlink num is %d",fp_dev->fp_netlink_num);
++	nl_sk = netlink_kernel_create(
++			&init_net, fp_dev->fp_netlink_num, &cfg);
++	if (nl_sk == NULL) {
++		pr_debug("netlink create failed\n");
++		return -1;
++	}
++	pr_debug( "netlink create success\n");
++	return 0;
++}
++
++int fp_netlink_destroy(struct fp_device *fp_dev)
++{
++	FUNC_ENTRY();
++	if (nl_sk != NULL) {
++		netlink_kernel_release(nl_sk);
++		nl_sk = NULL;
++		return 0;
++	}
++	return -1;
++}
+diff --git a/drivers/input/fingerprint/mi_fp/fp_platform.c b/drivers/input/fingerprint/mi_fp/fp_platform.c
+new file mode 100644
+index 0000000..0f7d05d
+--- /dev/null
++++ b/drivers/input/fingerprint/mi_fp/fp_platform.c
+@@ -0,0 +1,463 @@
++#include "fp_driver.h"
++/* -------------------------------------------------------------------- */
++/* fingerprint chip hardware configuration				*/
++/* -------------------------------------------------------------------- */
++#define DTS_NETLINK_NUM             "netlink-event"
++#define SENSORLOCATION              "sensor-loc"
++#define DTS_RST_HIGH_TIME           "xiaomi,rst_high_time"
++#define DTS_RST_LOW_TIME            "xiaomi,rst_low_time"
++#define DTS_IRQ_GPIO                "xiaomi,gpio_irq"
++#define DTS_PINCTL_IRQ_DEFAULT      "irq_default"
++#define DTS_PINCTL_IRQ_PULLDOWN     "irq_pulldown"
++#define DTS_VENDOR_NAME             "xiaomi,vendor_names"
++#define DTS_RESET_PIN_ENABLE_FLAG   "reset-pin-enable"
++#define DTS_RESET_PULL_FLAG         "reset-flag"
++#define DTS_PINCTL_RESET_HIGH       "reset_high"
++#define DTS_PINCTL_RESET_LOW        "reset_low"
++#define DTS_PINCTL_INTR2_HIGH       "intr2_high"
++#define DTS_PINCTL_INTR2_LOW        "intr2_low"
++#define DTS_INTR2_PIN_ENABLE_FLAG   "intr2-pin-enable"
++#define DTS_INTR2_SIDE_CONFIG       "intr2-side-config"
++#define DTS_INTR2_ELECTRICAL_CONFIG "intr2-default-electrical"
++#define DTS_INTR1_TRIGGER_HIGH      "intr1-trigger-high"
++
++int fp_parse_dts(struct fp_device *fp_dev)
++{
++	int ret;
++	struct device_node *node = fp_dev->driver_device->dev.of_node;
++	FUNC_ENTRY();
++	if (node) {
++		/* get fingerprint pinctrl config */
++		fp_dev->pinctrl = devm_pinctrl_get(&fp_dev->driver_device->dev);
++		if (IS_ERR(fp_dev->pinctrl)) {
++			ret = PTR_ERR(fp_dev->pinctrl);
++			pr_debug("can't find fingerprint pinctrl\n");
++		}
++
++		/* get irq resource */
++		fp_dev->irq_gpio = of_get_named_gpio(node, DTS_IRQ_GPIO, 0);
++		if (!gpio_is_valid(fp_dev->irq_gpio)) {
++			pr_err("IRQ GPIO is invalid.\n");
++			return -EPERM;
++		}
++		fp_dev->irq_num = gpio_to_irq(fp_dev->irq_gpio);
++
++		if (fp_dev->pinctrl) {
++			fp_dev->pins_int_default =
++				pinctrl_lookup_state(fp_dev->pinctrl, DTS_PINCTL_IRQ_DEFAULT);
++			if (IS_ERR(fp_dev->pins_int_default)) {
++				ret = PTR_ERR(fp_dev->pins_int_default);
++				pr_debug("can't find pinctrl irq_default\n");
++			}
++
++			fp_dev->pins_int_pulldown =
++				pinctrl_lookup_state(fp_dev->pinctrl, DTS_PINCTL_IRQ_PULLDOWN);
++			if (IS_ERR(fp_dev->pins_int_pulldown)) {
++				ret = PTR_ERR(fp_dev->pins_int_pulldown);
++				pr_debug("can't find pinctrl irq_pulldown");
++			}
++		}
++
++		/* Gets whether the INTR1 pin is triggered high */
++		if (of_find_property(node, DTS_INTR1_TRIGGER_HIGH, NULL)) {
++			fp_dev->intr1_trigger_high = true;
++		}
++
++		/* get netlink-event */
++		of_property_read_u32(node, DTS_NETLINK_NUM, &fp_dev->fp_netlink_num);
++
++		/* get fingerprint vendor info */
++		of_property_read_string(node, DTS_VENDOR_NAME, &fp_dev->vendor_names);
++
++		pr_debug("netlink_num = %d, vendor_names = %s\n", fp_dev->fp_netlink_num, fp_dev->vendor_names);
++
++#ifdef FP_ULTRA_QCOM
++
++		/* get fingerprint sensor location */
++		ret = of_property_read_u32_array(node, SENSORLOCATION, fp_dev->position.location, 4);
++
++		pr_debug("fp_dev->position.location = %d %d %d %d, ret = %d\n",
++			fp_dev->position.location[0], fp_dev->position.location[1], fp_dev->position.location[2],
++			fp_dev->position.location[3], ret);
++
++		/* get ipc resourece */
++		fp_dev->fw_ipc.gpio = of_get_named_gpio(node, DTS_IPC_GPIO, 0);
++		pr_debug("fp::ipc_gpio:%d\n", fp_dev->fw_ipc.gpio);
++		if (!gpio_is_valid(fp_dev->fw_ipc.gpio)) {
++			pr_debug("IPC GPIO is invalid.\n");
++			return -EPERM;
++		}
++		fp_dev->fw_ipc.irq = gpio_to_irq(fp_dev->fw_ipc.gpio);
++
++		atomic_set(&fp_dev->ipc_available, 1);
++		atomic_set(&fp_dev->wakelock_acquired, 0);
++
++		mutex_init(&fp_dev->mutex);
++		mutex_init(&fp_dev->ipc_events_mutex);
++
++		fp_dev->fw_ipc.work_init = false;
++#endif
++		fp_dev->vreg_3v3.mRegulator = regulator_get(&fp_dev->driver_device->dev, DTS_VOlT_REGULATER_3V3);
++		fp_dev->vreg_1v8.mRegulator = regulator_get(&fp_dev->driver_device->dev, DTS_VOlT_REGULATER_1V8);
++		fp_dev->vreg_gpio.mPwrGpio = of_get_named_gpio(node, DTS_VOlT_REGULATER_GPIO, 0);
++	} else {
++		pr_debug("device node is null\n");
++			return -EPERM;
++	}
++
++	/* get intr2 config side and get intr2 resource */
++	if (of_find_property(node, DTS_INTR2_PIN_ENABLE_FLAG, NULL)) {
++		if (of_find_property(node, DTS_INTR2_SIDE_CONFIG, NULL)) {
++			const char *str;
++			of_property_read_string(node, DTS_INTR2_SIDE_CONFIG, &str);
++			if (strcmp(str, "AP") == 0) {
++				fp_dev->intr2_side_config = 1;
++			} else if (strcmp(str, "TIC") == 0) {
++				fp_dev->intr2_side_config = 2;
++			} else {
++				fp_dev->intr2_side_config = 0;
++				pr_debug("intr2 is not config\n");
++			}
++		}
++		/* Intr2 is enable */
++		if (fp_dev->intr2_side_config != 0)
++		{
++			memset(fp_dev->intr2_electrical_config, 0, sizeof(fp_dev->intr2_electrical_config));
++			/* get whether the INTR2 pin needs the flag bit of fingerdown electrical */
++			if (of_find_property(node, DTS_INTR2_ELECTRICAL_CONFIG, NULL)) {
++				int count = of_property_count_u32_elems(node, DTS_INTR2_ELECTRICAL_CONFIG);
++				ret = of_property_read_u32_array(node, DTS_INTR2_ELECTRICAL_CONFIG, fp_dev->intr2_electrical_config, count);
++				pr_debug("intr2 electrical config flag = %d %d %d %d %d, ret = %d\n",
++					fp_dev->intr2_electrical_config[0], fp_dev->intr2_electrical_config[1], fp_dev->intr2_electrical_config[2],
++					fp_dev->intr2_electrical_config[3], fp_dev->intr2_electrical_config[4], ret);
++			}
++
++			/* Intr2 config to AP side */
++			if (fp_dev->intr2_side_config == 1) {
++				fp_dev->intr2_AP_pin_enable = true;
++				/* Init Intr2 Pinctrl */
++				if (fp_dev->pinctrl) {
++					fp_dev->pins_intr2_high =
++						pinctrl_lookup_state(fp_dev->pinctrl, DTS_PINCTL_INTR2_HIGH);
++					if (IS_ERR(fp_dev->pins_intr2_high)) {
++						ret = PTR_ERR(fp_dev->pins_intr2_high);
++						pr_debug("can't find pinctrl intr2_high\n");
++						fp_dev->intr2_AP_pin_enable = false;
++					}
++
++					fp_dev->pins_intr2_low =
++						pinctrl_lookup_state(fp_dev->pinctrl, DTS_PINCTL_INTR2_LOW);
++					if (IS_ERR(fp_dev->pins_intr2_low)) {
++						ret = PTR_ERR(fp_dev->pins_intr2_low);
++						pr_debug("can't find pinctrl intr2_low\n");
++					} else {
++						pinctrl_select_state(fp_dev->pinctrl, fp_dev->pins_intr2_low);
++						fp_dev->intr2_state = 0;
++						fp_dev->intr2_AP_pin_enable = false;
++					}
++
++					if (fp_dev->intr2_AP_pin_enable) {
++						spin_lock_init(&fp_dev->intr2_events_lock);
++						pr_debug("intr2 AP is enable.\n");
++					}
++				}
++			}
++			/* Intr2 config to TIC side */
++			else if (fp_dev->intr2_side_config == 2) {
++				pr_debug("intr2 TIC is enable.\n");
++			}
++		}
++	}
++
++	/* get reset pin enable status and get reset pin resource */
++	if (of_property_read_bool(node, DTS_RESET_PIN_ENABLE_FLAG)) {
++		memset(fp_dev->rst_pull_flag, 0, sizeof(fp_dev->rst_pull_flag));
++		/* get whether the rst pin needs the flag bit of pull */
++		of_property_read_u32_array(node, DTS_RESET_PULL_FLAG, fp_dev->rst_pull_flag, 5);
++		pr_debug("rst_pull_flag = %d %d %d %d %d\n",
++			fp_dev->rst_pull_flag[0], fp_dev->rst_pull_flag[1], fp_dev->rst_pull_flag[2],
++			fp_dev->rst_pull_flag[3], fp_dev->rst_pull_flag[4]);
++
++		/* get reset pin info */
++		ret = of_property_read_u32(node, DTS_RST_HIGH_TIME, &fp_dev->rst_high_delay);
++		if (ret != 0 || fp_dev->rst_high_delay == 0) {
++			fp_dev->rst_high_delay = FP_RESET_DEFAULT_TIME;
++		}
++		ret = of_property_read_u32(node, DTS_RST_LOW_TIME, &fp_dev->rst_low_delay);
++		if (ret != 0 || fp_dev->rst_low_delay == 0) {
++			fp_dev->rst_low_delay = FP_RESET_DEFAULT_TIME;
++		}
++
++		pr_debug("reset-pin is enable.\n");
++		fp_dev->reset_pin_enable = true;
++
++		if (fp_dev->pinctrl) {
++			fp_dev->pins_reset_high =
++				pinctrl_lookup_state(fp_dev->pinctrl, DTS_PINCTL_RESET_HIGH);
++			if (IS_ERR(fp_dev->pins_reset_high)) {
++				ret = PTR_ERR(fp_dev->pins_reset_high);
++				pr_debug("can't find pinctrl reset_high\n");
++				fp_dev->reset_pin_enable = false;
++			}
++
++			fp_dev->pins_reset_low =
++				pinctrl_lookup_state(fp_dev->pinctrl, DTS_PINCTL_RESET_LOW);
++			if (IS_ERR(fp_dev->pins_reset_low)) {
++				ret = PTR_ERR(fp_dev->pins_reset_low);
++				pr_debug("can't find pinctrl reset_low\n");
++				fp_dev->reset_pin_enable = false;
++			} else {
++				pinctrl_select_state(fp_dev->pinctrl, fp_dev->pins_reset_low);
++			}
++		}
++	} else {
++		pr_debug("reset-pin is not enable.\n");
++	}
++
++	pr_debug("irq_num = %d, rst_high_delay = %u, rst_low_delay = %u\n",
++		fp_dev->irq_num, fp_dev->rst_high_delay, fp_dev->rst_low_delay);
++
++	FUNC_EXIT();
++	return 0;
++}
++
++void fp_power_config(struct fp_device *fp_dev)
++{
++	fp_dev->vreg_3v3.enable = false;
++	fp_dev->vreg_1v8.enable = false;
++	fp_dev->vreg_gpio.enable = false;
++
++	fp_dev->vreg_3v3.IsGpio = false;
++	fp_dev->vreg_1v8.IsGpio = false;
++	fp_dev->vreg_gpio.IsGpio = true;
++
++	fp_dev->vreg_3v3.mRegulator = NULL;
++	fp_dev->vreg_1v8.mRegulator = NULL;
++	fp_dev->vreg_gpio.mPwrGpio = -EINVAL;
++}
++
++int fp_power_on(struct fp_vreg *vreg)
++{
++	int status = 0;
++	int retval = 0;
++
++	FUNC_ENTRY();
++
++	if (!vreg->IsGpio) {
++		if (vreg->mRegulator != NULL) {
++			if (!vreg->enable) {
++#ifdef CONFIG_FP_MTK_PLATFORM
++				regulator_set_voltage(vreg->mRegulator, 3300000, 3300000);
++#endif
++				status = regulator_enable(vreg->mRegulator);
++				mdelay(1);
++				status = regulator_get_voltage(vreg->mRegulator);
++				vreg->enable = true;
++				pr_debug("power on Ldo regulator value is %d!!\n", status);
++			} else {
++				pr_err("mRegulator is already power-on.");
++			}
++		} else {
++			pr_err("mRegulator is NULL.");
++			retval = -ENXIO;
++		}
++	} else {
++		if (vreg->mPwrGpio != -EINVAL) {
++			if (!vreg->enable) {
++				if (!gpio_is_valid(vreg->mPwrGpio)) {
++					pr_debug("mPwrGpio is invalid.\n");
++					retval = -EINVAL;
++				} else {
++					gpio_direction_output(vreg->mPwrGpio, 0);
++					mdelay(1);
++					gpio_direction_output(vreg->mPwrGpio, 1);
++					mdelay(1);
++
++					vreg->enable = true;
++					pr_debug("mPwrGpio power-on success.\n");
++				}
++			} else {
++				pr_err("mPwrGpio is already power-on.");
++			}
++		} else {
++			pr_err("mPwrGpio is NULL.");
++			retval = -ENXIO;
++		}
++	}
++
++	return retval;
++}
++
++int fp_power_off(struct fp_vreg *vreg)
++{
++	int status = 0;
++	int retval = 0;
++
++	FUNC_ENTRY();
++
++	if (!vreg->IsGpio) {
++		if (vreg->mRegulator != NULL) {
++			if (vreg->enable) {
++				status = regulator_disable(vreg->mRegulator);
++				mdelay(1);
++				status = regulator_get_voltage(vreg->mRegulator);
++				vreg->enable = false;
++				pr_debug("power off Ldo regulator_value %d!!\n", status);
++			} else {
++				pr_err("mRegulator is already power-off.");
++			}
++		} else {
++			pr_err("mRegulator is NULL.");
++			retval = -ENXIO;
++		}
++	} else {
++		if (vreg->mPwrGpio != -EINVAL) {
++			if (vreg->enable) {
++				if (!gpio_is_valid(vreg->mPwrGpio)) {
++					pr_debug("mPwrGpio is invalid.\n");
++					retval = -EINVAL;
++				} else {
++					gpio_direction_output(vreg->mPwrGpio, 0);
++					mdelay(1);
++					vreg->enable = false;
++					pr_debug("mPwrGpio power-off success.\n");
++				}
++			} else {
++				pr_err("mPwrGpio is already power-off.");
++			}
++		} else {
++			pr_err("mPwrGpio is NULL.");
++			retval = -ENXIO;
++		}
++	}
++
++	return retval;
++}
++
++void fp_hw_reset(struct fp_device *fp_dev)
++{
++	pinctrl_select_state(fp_dev->pinctrl, fp_dev->pins_reset_low);
++	mdelay(fp_dev->rst_low_delay);
++	pinctrl_select_state(fp_dev->pinctrl, fp_dev->pins_reset_high);
++	mdelay(fp_dev->rst_high_delay);
++}
++
++/* Delay adjustable time before and after reset */
++void fp_hw_reset_delay(struct fp_device *fp_dev, u_int32_t rst_low_delay, u_int32_t rst_high_delay)
++{
++	pr_debug( "rst_low time = %u, rst_high time = %u.\n", rst_low_delay, rst_high_delay);
++	pinctrl_select_state(fp_dev->pinctrl, fp_dev->pins_reset_low);
++	mdelay(rst_low_delay);
++	pinctrl_select_state(fp_dev->pinctrl, fp_dev->pins_reset_high);
++	mdelay(rst_high_delay);
++}
++
++void fp_acquire_stay_wake_time_ms(struct fp_device *fp_dev, unsigned int msec)
++{
++	if (fp_dev->wakesrc == NULL) {
++		pr_err("fp wakeup source time is NULL\n");
++		return;
++	}
++	__pm_wakeup_event(fp_dev->wakesrc, msec);
++}
++
++void fp_acquire_stay_wake(struct fp_device *fp_dev)
++{
++	if (fp_dev->wakesrc == NULL) {
++		pr_err("fp wakeup source is NULL\n");
++		return;
++	}
++	__pm_stay_awake(fp_dev->wakesrc);
++}
++
++void fp_release_stay_wake(struct fp_device *fp_dev)
++{
++	if (fp_dev->wakesrc == NULL) {
++		pr_err("fp wakeup source is NULL\n");
++		return;
++	}
++	__pm_relax(fp_dev->wakesrc);
++}
++
++void fp_enable_irq(struct fp_device *fp_dev)
++{
++	if (1 == fp_dev->irq_enabled) {
++		pr_debug( "irq already enabled\n");
++	} else {
++		enable_irq(fp_dev->irq_num);
++		fp_dev->irq_enabled = 1;
++		pr_debug( "enable irq!\n");
++	}
++}
++
++void fp_disable_irq(struct fp_device *fp_dev)
++{
++	if (0 == fp_dev->irq_enabled) {
++		pr_debug( "irq already disabled\n");
++	} else {
++		disable_irq(fp_dev->irq_num);
++		fp_dev->irq_enabled = 0;
++		pr_debug("disable irq!\n");
++	}
++}
++
++void fp_kernel_key_input(struct fp_device *fp_dev, struct fp_key *fp_key)
++{
++	uint32_t key_input = 0;
++
++	if (FP_KEY_HOME == fp_key->key) {
++		key_input = FP_KEY_INPUT_HOME;
++	} else if (FP_KEY_HOME_DOUBLE_CLICK == fp_key->key) {
++		key_input = FP_KEY_DOUBLE_CLICK;
++	} else if (FP_KEY_POWER == fp_key->key) {
++		key_input = FP_KEY_INPUT_POWER;
++	} else if (FP_KEY_CAMERA == fp_key->key) {
++		key_input = FP_KEY_INPUT_CAMERA;
++	} else {
++		/* add special key define */
++		key_input = fp_key->key;
++	}
++
++	pr_debug("received key event[%d], key=%d, value=%d\n",
++		 key_input, fp_key->key, fp_key->value);
++
++	if ((FP_KEY_POWER == fp_key->key || FP_KEY_CAMERA == fp_key->key)
++		&& (fp_key->value == 1)) {
++		input_report_key(fp_dev->input, key_input, 1);
++		input_sync(fp_dev->input);
++		input_report_key(fp_dev->input, key_input, 0);
++		input_sync(fp_dev->input);
++	}
++
++	if (FP_KEY_HOME_DOUBLE_CLICK == fp_key->key) {
++		pr_debug("input report key event double click");
++		input_report_key(fp_dev->input, key_input, fp_key->value);
++		input_sync(fp_dev->input);
++	}
++}
++
++void fp_local_time_printk(const char *format, ...)
++{
++	struct timespec64 tv;
++	struct rtc_time tm;
++	unsigned long local_time;
++	struct va_format vaf;
++	va_list args;
++
++	ktime_get_real_ts64(&tv);
++	/* Convert rtc to local time */
++	local_time = (u32)(tv.tv_sec - (sys_tz.tz_minuteswest * 60));
++	rtc_time64_to_tm(local_time, &tm);
++
++	va_start(args, format);
++	vaf.fmt = format;
++	vaf.va = &args;
++
++	printk("xiaomi-fp [%d-%02d-%02d %02d:%02d:%02d.%06lu] %pV",
++			tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
++			tm.tm_hour, tm.tm_min, tm.tm_sec, tv.tv_nsec / 1000,
++			&vaf);
++
++	va_end(args);
++}
++
+diff --git a/drivers/input/fingerprint/mi_fp/fp_ultra.h b/drivers/input/fingerprint/mi_fp/fp_ultra.h
+new file mode 100644
+index 0000000..4b43fab
+--- /dev/null
++++ b/drivers/input/fingerprint/mi_fp/fp_ultra.h
+@@ -0,0 +1,42 @@
++#ifndef FP_ULTRA_H
++#define FP_ULTRA_H
++
++#include <linux/types.h>
++#include <linux/workqueue.h>
++#include <linux/ktime.h>
++#include <linux/time.h>
++
++#define DTS_IPC_GPIO				"xiaomi,gpio_ipc"
++#define DTS_INTR2_GPIO				"xiaomi,gpio_intr2"
++
++#define FP_IPC_DEV_NAME "qbt_ipc"
++
++#define QBT_INPUT_DEV_VERSION 0x0100
++
++#define MAX_FW_EVENTS 128
++
++/*
++ * enum qbt_fw_event -
++ *      enumeration of firmware events
++ * @FW_EVENT_FINGER_DOWN - finger down detected
++ * @FW_EVENT_FINGER_UP - finger up detected
++ * @FW_EVENT_IPC - an IPC from the firmware is pending
++ */
++enum qbt_fw_event {
++	FW_EVENT_IPC = 3,
++};
++
++
++struct fw_ipc_info {
++	int gpio;
++	int irq;
++	bool irq_enabled;
++	struct work_struct work;
++    bool work_init;
++};
++
++struct ipc_event {
++	enum qbt_fw_event ev;
++};
++
++#endif
+\ No newline at end of file
