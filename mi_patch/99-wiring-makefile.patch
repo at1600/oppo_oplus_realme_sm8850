@@ -1,0 +1,120 @@
+diff --git a/drivers/Makefile b/drivers/Makefile
+index 86d7b43..843132c 100644
+--- a/drivers/Makefile
++++ b/drivers/Makefile
+@@ -202,3 +202,10 @@ obj-$(CONFIG_MIHW)		+= mihw/
+ 
+ #Re-Kernel Support
+ obj-$(CONFIG_REKERNEL)		+= rekernel/
++
++# Xiaomi (pandora / SM8850) 新增驱动
++obj-y				+= rsmc/
++obj-y				+= rfchip/
++obj-y				+= ntn/
++obj-y				+= powerinsight/
++obj-y				+= stmvl53l5/
+diff --git a/drivers/input/Makefile b/drivers/input/Makefile
+index c787532..18bb1f9 100644
+--- a/drivers/input/Makefile
++++ b/drivers/input/Makefile
+@@ -31,3 +31,6 @@ obj-$(CONFIG_INPUT_KUNIT_TEST)	+= tests/
+ obj-$(CONFIG_INPUT_APMPOWER)	+= apm-power.o
+ 
+ obj-$(CONFIG_RMI4_CORE)		+= rmi4/
++
++# Xiaomi fingerprint
++obj-y				+= fingerprint/
+diff --git a/drivers/input/misc/Makefile b/drivers/input/misc/Makefile
+index 4f7f736..bfa815b 100644
+--- a/drivers/input/misc/Makefile
++++ b/drivers/input/misc/Makefile
+@@ -92,3 +92,7 @@ obj-$(CONFIG_INPUT_WM831X_ON)		+= wm831x-on.o
+ obj-$(CONFIG_INPUT_XEN_KBDDEV_FRONTEND)	+= xen-kbdfront.o
+ obj-$(CONFIG_INPUT_YEALINK)		+= yealink.o
+ obj-$(CONFIG_INPUT_IDEAPAD_SLIDEBAR)	+= ideapad_slidebar.o
++
++# Xiaomi haptics
++obj-y				+= cs40l26_haptic/
++obj-y				+= qcom-hv-haptics.o
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index a43fcbe..84f7d54 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -74,3 +74,7 @@ obj-$(CONFIG_MARVELL_CN10K_DPI)	+= mrvl_cn10k_dpi.o
+ obj-y				+= keba/
+ obj-$(CONFIG_UID_SYS_STATS)	+= uid_sys_stats.o
+ obj-$(CONFIG_PKVM_SMC_FILTER)  += pkvm-smc/
++
++# Xiaomi iorap2 / dio dma mapper
++obj-y				+= iorap2/
++obj-y				+= dio_dma_mapper/
+diff --git a/drivers/soc/qcom/Makefile b/drivers/soc/qcom/Makefile
+index acbca2a..9222414 100644
+--- a/drivers/soc/qcom/Makefile
++++ b/drivers/soc/qcom/Makefile
+@@ -39,3 +39,4 @@ obj-$(CONFIG_QCOM_ICC_BWMON)	+= icc-bwmon.o
+ qcom_ice-objs			+= ice.o
+ obj-$(CONFIG_QCOM_INLINE_CRYPTO_ENGINE)	+= qcom_ice.o
+ obj-$(CONFIG_QCOM_PBS) +=	qcom-pbs.o
++obj-y				+= debug_symbol.o
+diff --git a/drivers/usb/Makefile b/drivers/usb/Makefile
+index 949eca0..755c693 100644
+--- a/drivers/usb/Makefile
++++ b/drivers/usb/Makefile
+@@ -68,3 +68,7 @@ obj-$(CONFIG_USBIP_CORE)	+= usbip/
+ obj-$(CONFIG_TYPEC)		+= typec/
+ 
+ obj-$(CONFIG_USB_ROLE_SWITCH)	+= roles/
++
++# Xiaomi usb repeater / redriver
++obj-y				+= repeater/
++obj-y				+= redriver/
+diff --git a/drivers/usb/phy/Makefile b/drivers/usb/phy/Makefile
+index e5d619b..77973af 100644
+--- a/drivers/usb/phy/Makefile
++++ b/drivers/usb/phy/Makefile
+@@ -23,3 +23,4 @@ obj-$(CONFIG_USB_MXS_PHY)		+= phy-mxs-usb.o
+ obj-$(CONFIG_USB_ULPI)			+= phy-ulpi.o
+ obj-$(CONFIG_USB_ULPI_VIEWPORT)		+= phy-ulpi-viewport.o
+ obj-$(CONFIG_KEYSTONE_USB_PHY)		+= phy-keystone.o
++obj-y				+= phy-msm-m31-eusb2.o
+diff --git a/drivers/xiaomi/Makefile b/drivers/xiaomi/Makefile
+index 94a6138..2910eb0 100644
+--- a/drivers/xiaomi/Makefile
++++ b/drivers/xiaomi/Makefile
+@@ -6,3 +6,13 @@ obj-y				+= mi_trace/
+ obj-y				+= swinfo/
+ 
+ 
++obj-y				+= memcheck/
++obj-y				+= mi_kernel_monitor/
++obj-y				+= bootmonitor/
++obj-y				+= boottime/
++obj-y				+= mtdoops/
++obj-y				+= cpq/
++obj-y				+= fault_report/
++obj-y				+= kshrink_slabd/
++obj-y				+= mi_wq_dynamic_priority/
++obj-y				+= scene_swappiness/
+diff --git a/mm/Makefile b/mm/Makefile
+index 5629f1c..54454d9 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -150,3 +150,6 @@ obj-$(CONFIG_GENERIC_IOREMAP) += ioremap.o
+ obj-$(CONFIG_SHRINKER_DEBUG) += shrinker_debug.o
+ obj-$(CONFIG_EXECMEM) += execmem.o
+ obj-$(CONFIG_TMPFS_QUOTA) += shmem_quota.o
++
++# Xiaomi dynamic readahead
++obj-y				+= dynamic_readahead/
+diff --git a/sound/soc/codecs/Makefile b/sound/soc/codecs/Makefile
+index 47c621b..4b8a141 100644
+--- a/sound/soc/codecs/Makefile
++++ b/sound/soc/codecs/Makefile
+@@ -822,3 +822,6 @@ obj-$(CONFIG_SND_SOC_LPASS_TX_MACRO)	+= snd-soc-lpass-tx-macro.o
+ 
+ # Mux
+ obj-$(CONFIG_SND_SOC_SIMPLE_MUX)	+= snd-soc-simple-mux.o
++
++# Xiaomi cs40l26 (haptics 依赖的音圈马达 codec 核心)
++obj-y				+= cs40l26.o

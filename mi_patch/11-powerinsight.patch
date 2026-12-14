@@ -1,0 +1,2336 @@
+diff --git a/drivers/powerinsight/Kconfig b/drivers/powerinsight/Kconfig
+new file mode 100644
+index 0000000..46cf142
+--- /dev/null
++++ b/drivers/powerinsight/Kconfig
+@@ -0,0 +1,3 @@
++source "$(KCONFIG_EXT_PREFIX)drivers/powerinsight/gpu_stats/Kconfig"
++source "$(KCONFIG_EXT_PREFIX)drivers/powerinsight/gpu_freq_stats/Kconfig"
++source "$(KCONFIG_EXT_PREFIX)drivers/powerinsight/common/Kconfig"
+diff --git a/drivers/powerinsight/common/Kconfig b/drivers/powerinsight/common/Kconfig
+new file mode 100644
+index 0000000..93182bc
+--- /dev/null
++++ b/drivers/powerinsight/common/Kconfig
+@@ -0,0 +1,11 @@
++config POWERINSIGHT
++	tristate "Power Insight"
++	default n
++	help
++	  This driver provides PowerInsight feature
++
++config POWERINSIGHT_TASK_CPU_POWER
++	tristate "powerinsight Task CPU Power"
++	depends on POWERINSIGHT && (CPU_FREQ_POWER_STAT || ARCH_MSM)
++	help
++	  Get task cpu power
+diff --git a/drivers/powerinsight/common/Makefile b/drivers/powerinsight/common/Makefile
+new file mode 100644
+index 0000000..3f6fced
+--- /dev/null
++++ b/drivers/powerinsight/common/Makefile
+@@ -0,0 +1,6 @@
++# SPDX-License-Identifier: GPL-2.0
++obj-y += cpu_stats/
++obj-y += utils/
++obj-y += powerinsight.o
++obj-y += powerinsight_cpu_stats.o
++obj-y += powerinsight_gpu_stats.o
+diff --git a/drivers/powerinsight/common/cpu_stats/Makefile b/drivers/powerinsight/common/cpu_stats/Makefile
+new file mode 100644
+index 0000000..7453fe0
+--- /dev/null
++++ b/drivers/powerinsight/common/cpu_stats/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0
++obj-y += powerinsight_proc_decompose.o
+diff --git a/drivers/powerinsight/common/cpu_stats/powerinsight_cpu_stats_common.h b/drivers/powerinsight/common/cpu_stats/powerinsight_cpu_stats_common.h
+new file mode 100644
+index 0000000..e9e8e16
+--- /dev/null
++++ b/drivers/powerinsight/common/cpu_stats/powerinsight_cpu_stats_common.h
+@@ -0,0 +1,53 @@
++#ifndef POWERINSIGHT_CPU_STATS_COMMON_H
++#define POWERINSIGHT_CPU_STATS_COMMON_H
++
++#include <linux/sched.h>
++#include <linux/sched/signal.h>
++
++#define KERNEL_TGID				0
++#define KERNEL_NAME				"kernel"
++#define PREFIX_LEN				32
++#define MAX_CPU_FREQ_NR			64
++
++static inline bool powerinsight_is_kthread(struct task_struct *task)
++{
++	return task->flags & PF_KTHREAD;
++}
++
++static inline bool powerinsight_is_kernel_tgid(pid_t tgid)
++{
++	return tgid == KERNEL_TGID;
++}
++
++// combine kernel thread to same entry which tgid is 0
++static inline int powerinsight_get_task_normalized_tgid(struct task_struct *task)
++{
++	return (powerinsight_is_kthread(task) ? KERNEL_TGID : task->tgid);
++}
++
++static inline const char *powerinsight_get_task_normalized_name(struct task_struct *task)
++{
++	return (powerinsight_is_kthread(task) ? KERNEL_NAME : (task->group_leader ?
++		task->group_leader->comm : task->comm));
++}
++
++static inline bool powerinsight_thread_group_dying(struct task_struct *task)
++{
++	return thread_group_leader(task);
++}
++
++static inline bool powerinsight_is_task_alive(struct task_struct *task)
++{
++#ifdef CONFIG_POWERINSIGHT_TASK_CPU_POWER
++	// uid_sys_stats.c will set @cpu_power as ULLONG_MAX when task is exiting
++	if (task->cpu_power == ULLONG_MAX)
++		return false;
++#endif
++	return !(task->flags & PF_EXITING);
++}
++
++int powerinsight_set_proc_decompose(const void __user *argp);
++void powerinsight_remove_proc_decompose(pid_t tgid);
++void powerinsight_set_proc_entry_decompose(pid_t tgid, struct task_struct *task, const char *name);
++
++#endif // POWERINSIGHT_CPU_STATS_COMMON_H
+diff --git a/drivers/powerinsight/common/cpu_stats/powerinsight_proc_decompose.c b/drivers/powerinsight/common/cpu_stats/powerinsight_proc_decompose.c
+new file mode 100644
+index 0000000..a612dc5
+--- /dev/null
++++ b/drivers/powerinsight/common/cpu_stats/powerinsight_proc_decompose.c
+@@ -0,0 +1,215 @@
++#include <linux/sched/signal.h>
++#include <linux/slab.h>
++
++#include "powerinsight_cpu_stats_common.h"
++#include "../utils/powerinsight_utils.h"
++
++#define DECOMPOSE_COUNT_MAX		10
++#define DECOMPOSE_RETYR_MAX		100
++#define DECOMPOSE_RETRY_PERIOD	20
++
++struct powerinsight_decompose_info {
++	uid_t uid;
++	char comm[TASK_COMM_LEN];
++	char prefix[PREFIX_LEN];
++} __packed;
++
++struct powerinsight_proc_decompose {
++	pid_t tgid;
++	struct powerinsight_decompose_info decompose;
++	struct list_head node;
++};
++
++static DEFINE_MUTEX(powerinsight_proc_decompose_lock);
++static void powerinsight_decompose_work_fn(struct work_struct *work);
++static DECLARE_DELAYED_WORK(powerinsight_decompose_work, powerinsight_decompose_work_fn);
++static LIST_HEAD(powerinsight_proc_decompose_list);
++static int decompose_count;
++static int decompose_count_target;
++static int decompose_check_retry;
++
++static inline bool powerinsight_check_proc_compose_count(void)
++{
++	return decompose_count == decompose_count_target;
++}
++
++static struct powerinsight_proc_decompose *powerinsight_find_decompose_entry_locked(pid_t tgid)
++{
++	struct powerinsight_proc_decompose *entry = NULL;
++
++	list_for_each_entry(entry, &powerinsight_proc_decompose_list, node) {
++		if (entry->tgid == tgid)
++			return entry;
++	}
++
++	return NULL;
++}
++
++static struct task_struct *powerinsight_find_proc(uid_t t_uid, const char *t_comm)
++{
++	uid_t uid;
++	struct task_struct *p = NULL, *t = NULL, *task = NULL;
++	bool finding_kthread = false;
++
++	finding_kthread = !strncmp(t_comm, KERNEL_NAME, TASK_COMM_LEN - 1);
++	rcu_read_lock();
++	for_each_process_thread(p, t) {
++		if (!powerinsight_is_task_alive(t))
++			continue;
++
++		if (powerinsight_is_kthread(t)) {
++			if (!finding_kthread)
++				continue;
++			task = t;
++			break;
++		}
++		uid = from_kuid_munged(current_user_ns(), task_uid(t));
++		if (uid == t_uid && !strncmp(t->comm, t_comm, TASK_COMM_LEN - 1)) {
++			task = t;
++			break;
++		}
++	}
++	if (task)
++		get_task_struct(task);
++	rcu_read_unlock();
++
++	return task;
++}
++
++static bool powerinsight_check_proc_decompose_locked(void)
++{
++	struct powerinsight_proc_decompose *entry = NULL;
++	struct task_struct *task = NULL;
++
++	list_for_each_entry(entry, &powerinsight_proc_decompose_list, node) {
++		if (entry->tgid >= 0)
++			continue;
++
++		task = powerinsight_find_proc(entry->decompose.uid, entry->decompose.comm);
++		if (task) {
++			entry->tgid = powerinsight_get_task_normalized_tgid(task);
++			powerinsight_set_proc_entry_decompose(entry->tgid, task, entry->decompose.prefix);
++			put_task_struct(task);
++			decompose_count++;
++			powerinsight_info("Add decompose proc: %d, %s", entry->tgid, entry->decompose.prefix);
++		}
++	}
++
++	return powerinsight_check_proc_compose_count();
++}
++
++static void powerinsight_schedule_decompose_work_locked(void)
++{
++	unsigned long delay;
++
++	if (decompose_check_retry > DECOMPOSE_RETYR_MAX)
++		return;
++	decompose_check_retry++;
++	delay = ((decompose_check_retry % DECOMPOSE_RETRY_PERIOD) != 0) ? (HZ / 2) : (5 * HZ);
++	schedule_delayed_work(&powerinsight_decompose_work, delay);
++}
++
++static void powerinsight_decompose_work_fn(struct work_struct *work)
++{
++	mutex_lock(&powerinsight_proc_decompose_lock);
++	if (!powerinsight_check_proc_decompose_locked()) {
++		powerinsight_schedule_decompose_work_locked();
++	} else {
++		decompose_check_retry = 0;
++		powerinsight_info("Succeed to get processes to decompose, count: %d", decompose_count);
++	}
++	mutex_unlock(&powerinsight_proc_decompose_lock);
++}
++
++void powerinsight_remove_proc_decompose(pid_t tgid)
++{
++	struct powerinsight_proc_decompose *entry = NULL;
++
++	mutex_lock(&powerinsight_proc_decompose_lock);
++	entry = powerinsight_find_decompose_entry_locked(tgid);
++	if (entry != NULL) {
++		powerinsight_info("Remove decompose proc: %d, %s", tgid, entry->decompose.prefix);
++		entry->tgid = -1;
++		decompose_count--;
++		powerinsight_schedule_decompose_work_locked();
++	}
++	mutex_unlock(&powerinsight_proc_decompose_lock);
++}
++
++static void powerinsight_clear_proc_decompose_locked(void)
++{
++	struct powerinsight_proc_decompose *entry = NULL, *tmp = NULL;
++
++	list_for_each_entry_safe(entry, tmp, &powerinsight_proc_decompose_list, node) {
++		list_del_init(&entry->node);
++		kfree(entry);
++	}
++	decompose_count = 0;
++	decompose_count_target = 0;
++	decompose_check_retry = 0;
++}
++
++static int powerinsight_set_proc_decompose_list(const struct powerinsight_decompose_info *info, int info_cnt)
++{
++	int ret = 0, cnt;
++	struct powerinsight_proc_decompose *entry = NULL;
++
++	mutex_lock(&powerinsight_proc_decompose_lock);
++	powerinsight_clear_proc_decompose_locked();
++	for (cnt = 0; cnt < info_cnt; cnt++) {
++		entry = kzalloc(sizeof(struct powerinsight_proc_decompose), GFP_KERNEL);
++		if (entry == NULL) {
++			ret = -ENOMEM;
++			goto exit;
++		}
++		memcpy(&entry->decompose, info, sizeof(struct powerinsight_decompose_info));
++		entry->decompose.comm[TASK_COMM_LEN - 1] = '\0';
++		entry->decompose.prefix[PREFIX_LEN - 1] = '\0';
++		entry->tgid = -1;
++		list_add_tail(&entry->node, &powerinsight_proc_decompose_list);
++		info++;
++	}
++
++exit:
++	decompose_count_target = cnt;
++	if ((cnt > 0) && !powerinsight_check_proc_decompose_locked())
++		powerinsight_schedule_decompose_work_locked();
++	mutex_unlock(&powerinsight_proc_decompose_lock);
++
++	return ret;
++}
++
++int powerinsight_set_proc_decompose(const void __user *argp)
++{
++	int ret = 0, size, count, length, remain;
++	struct dev_transmit_t *transmit = NULL;
++
++	if (copy_from_user(&length, argp, sizeof(int)))
++		return -EFAULT;
++
++	count = length / (int)(sizeof(struct powerinsight_decompose_info));
++	remain = length % (int)(sizeof(struct powerinsight_decompose_info));
++	if ((count <= 0) || (count > DECOMPOSE_COUNT_MAX) || (remain != 0)) {
++		powerinsight_err("Invalid length, length: %d, count: %d, remain: %d", length, count, remain);
++		return -EINVAL;
++	}
++
++	size = length + sizeof(struct dev_transmit_t);
++	transmit = kzalloc(size, GFP_KERNEL);
++	if (transmit == NULL)
++		return -ENOMEM;
++
++	if (copy_from_user(transmit, argp, size)) {
++		ret = -EFAULT;
++		goto exit;
++	}
++
++	ret = powerinsight_set_proc_decompose_list((const struct powerinsight_decompose_info *)(transmit->data), count);
++	if (ret < 0)
++		powerinsight_err("Failed to set process decompose list");
++
++exit:
++	kfree(transmit);
++
++	return ret;
++}
+diff --git a/drivers/powerinsight/common/powerinsight.c b/drivers/powerinsight/common/powerinsight.c
+new file mode 100644
+index 0000000..2f1bb79
+--- /dev/null
++++ b/drivers/powerinsight/common/powerinsight.c
+@@ -0,0 +1,136 @@
++#include <linux/init.h>
++#ifdef CONFIG_COMPAT
++#include <linux/compat.h>
++#endif
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++#include <linux/types.h> 
++
++#include "powerinsight_gpu_stats.h"
++#include "powerinsight_cpu_stats.h"
++#include "utils/powerinsight_utils.h"
++#include <linux/printk.h>
++#include "powerinsight_plat.h"
++#include "powerinsight_ioctl.h"
++
++#define POWERINSIGHT_MAGIC 'k'
++
++int powerinsight_register_module_ops(enum powerinsight_module_t module, void *mops)
++{
++	int ret = -EINVAL;
++
++	switch (module) {
++	case POWERINSIGHT_MODULE_GPU:
++		ret = powerinsight_gpu_register_ops(mops);
++		break;
++	default:
++		break;
++	}
++
++	return ret;
++}
++EXPORT_SYMBOL(powerinsight_register_module_ops);
++
++int powerinsight_unregister_module_ops(enum powerinsight_module_t module)
++{
++	int ret = -EINVAL;
++
++	switch (module) {
++	case POWERINSIGHT_MODULE_GPU:
++		ret = powerinsight_gpu_unregister_ops();
++		break;
++	default:
++		break;
++	}
++
++	return ret;
++}
++EXPORT_SYMBOL(powerinsight_unregister_module_ops);
++
++static long powerinsight_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
++{
++	int rc;
++	void __user *argp = (void __user *)arg;
++
++	rc = 0;
++	switch (_IOC_TYPE(cmd)) {
++	case POWERINSIGHT_IOC_GPU:
++		rc = powerinsight_ioctl_gpu(cmd, argp);
++		break;
++	case POWERINSIGHT_IOC_CPU:
++		rc = powerinsight_ioctl_cpu(cmd, argp);
++		break;
++	default:
++		rc = -EINVAL;
++		break;
++	}
++	return rc;
++}
++
++#ifdef CONFIG_COMPAT
++static long powerinsight_compat_ioctl(struct file *filp,
++			unsigned int cmd, unsigned long arg)
++{
++	return powerinsight_ioctl(filp, cmd, (unsigned long) compat_ptr(arg));
++}
++#endif
++
++static int powerinsight_open(struct inode *inode, struct file *filp)
++{
++	return 0;
++}
++
++static int powerinsight_release(struct inode *inode, struct file *filp)
++{
++	return 0;
++}
++
++static const struct file_operations powerinsight_device_fops = {
++	.owner = THIS_MODULE,
++	.unlocked_ioctl = powerinsight_ioctl,
++#ifdef CONFIG_COMPAT
++	.compat_ioctl	= powerinsight_compat_ioctl,
++#endif
++	.open = powerinsight_open,
++	.release = powerinsight_release,
++};
++
++static struct miscdevice powerinsight_device = {
++	.name = "powerinsight",
++	.fops = &powerinsight_device_fops,
++	.minor = MISC_DYNAMIC_MINOR,
++};
++
++static int __init powerinsight_init(void)
++{
++	int ret = 0;
++
++	powerinsight_gpu_stats_init();
++	powerinsight_proc_cputime_init();
++
++	ret = misc_register(&powerinsight_device);
++	if (ret) {
++		pr_err("Failed to register powerinsight device (error: %d)\n", ret);
++		return ret;
++	}
++
++	return 0;
++}
++
++static void __exit powerinsight_exit(void)
++{
++	powerinsight_gpu_stats_exit();
++	powerinsight_proc_cputime_exit();
++
++	misc_deregister(&powerinsight_device);
++}
++
++late_initcall_sync(powerinsight_init);
++module_exit(powerinsight_exit);
++
++MODULE_LICENSE("GPL");
++MODULE_AUTHOR("xuyouwei@xiaomi.com");
++MODULE_DESCRIPTION("PowerInsight");
+diff --git a/drivers/powerinsight/common/powerinsight_cpu_stats.c b/drivers/powerinsight/common/powerinsight_cpu_stats.c
+new file mode 100644
+index 0000000..09c7809
+--- /dev/null
++++ b/drivers/powerinsight/common/powerinsight_cpu_stats.c
+@@ -0,0 +1,814 @@
++#include "powerinsight_cpu_stats.h"
++
++#include <linux/init.h>
++#include <linux/mm.h>
++#include <linux/net.h>
++#include <linux/profile.h>
++#include <linux/slab.h>
++#include <linux/version.h>
++#include <linux/sched/stat.h>
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0))
++#include <linux/sched.h>
++#include <linux/sched/cputime.h>
++#include <linux/sched/signal.h>
++#endif
++
++#include "powerinsight_ioctl.h"
++
++#include "cpu_stats/powerinsight_cpu_stats_common.h"
++#include "utils/powerinsight_hashtable.h"
++#include "utils/powerinsight_utils.h"
++
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0))
++typedef u64 powerinsight_cputime_t;
++#else
++typedef cputime_t powerinsight_cputime_t;
++#endif
++
++#define IOC_PROC_CPUTIME_ENABLE POWERINSIGHT_CPU_DIR_IOC(_IOC_WRITE, 1, int)
++// #define IOC_PROC_CPUTIME_GET POWERINSIGHT_CPU_DIR_IOC(_IOC_READ, 2, struct powerinsight_cpu_stats)
++#define IOC_PROC_CPUTIME_GET POWERINSIGHT_CPU_DIR_IOC(_IOC_READ, 2, struct powerinsight_cpu_stats*)
++#define IOC_TASK_CPUPOWER_SUPPORT POWERINSIGHT_CPU_DIR_IOC(_IOC_READ, 3, bool)
++#define IOC_PROC_DECOMPOSE_SET POWERINSIGHT_CPU_DIR_IOC(_IOC_WRITE, 4, struct dev_transmit_t)
++
++#define PROC_HASH_BITS			15
++#define THREAD_HASH_BITS		10
++#define BASE_COUNT				1500
++#define MAX_PROC_AVAIL_COUNT	1024
++#define MAX_THREAD_AVAIL_COUNT	2048
++#define RCU_LOCK_BREAK_TIMEOUT	(HZ / 10)
++
++#define powerinsight_check_entry_state(entry, expected)	((entry)->state == (expected))
++#define powerinsight_check_update_entry_state(entry, expected, updated) \
++	({ \
++		bool ret = powerinsight_check_entry_state(entry, expected); \
++		if (!ret) \
++			(entry)->state = (updated); \
++		ret; \
++	})
++
++enum {
++	CMDLINE_NEED_TO_GET = 0,
++	CMDLINE_PROCESS,
++	CMDLINE_THREAD,
++};
++
++enum {
++	PROCESS_STATE_DEAD = 0,
++	PROCESS_STATE_ACTIVE,
++};
++
++enum {
++	POWERINSIGHT_STATE_DEAD,
++	POWERINSIGHT_STATE_ALIVE,
++	POWERINSIGHT_STATE_UNSETTLED,
++};
++
++struct powerinsight_thread_entry {
++	pid_t pid;
++	powerinsight_cputime_t time;
++#ifdef CONFIG_POWERINSIGHT_TASK_CPU_POWER
++	unsigned long long power;
++#endif
++	int8_t state;
++	char name[NAME_LEN];
++	struct hlist_node hash;
++};
++
++struct powerinsight_proc_entry {
++	pid_t tgid;
++	uid_t uid;
++	powerinsight_cputime_t dead_time;
++	powerinsight_cputime_t active_time;
++#ifdef CONFIG_POWERINSIGHT_TASK_CPU_POWER
++	unsigned long long dead_power;
++	unsigned long long active_power;
++#endif
++	int8_t state;
++	bool decomposed;
++	bool cmdline;
++	char name[NAME_LEN];
++	struct powerinsight_dynamic_hashtable *threads;
++	struct hlist_node hash;
++};
++
++struct powerinsight_cputime_transmit {
++	long long timestamp;
++	int type;
++	int count;
++	unsigned char value[0];
++} __packed;
++
++static int powerinsight_proc_cputime_enable(void __user *argp);
++static int powerinsight_get_task_cpupower_enable(void __user *argp);
++static int powerinsight_get_proc_cputime(void __user *argp);
++static int powerinsight_get_stats(struct powerinsight_cpu_stats *stats);
++
++static DECLARE_POWERINSIGHT_HASHTABLE(proc_hash_table, PROC_HASH_BITS);
++static DEFINE_MUTEX(powerinsight_proc_lock);
++static atomic_t proc_cputime_enable;
++static atomic_t dead_count;
++static atomic_t active_count;
++static pid_t powerinsightd_tgid;
++static int proc_entry_avail_cnt;
++static int thread_entry_avail_cnt;
++static struct powerinsight_proc_entry *proc_entry_avail_pool[MAX_PROC_AVAIL_COUNT];
++static struct powerinsight_thread_entry *thread_entry_avail_pool[MAX_THREAD_AVAIL_COUNT];
++static bool update_active_succ = true;
++
++#ifdef CONFIG_POWERINSIGHT_TASK_CPU_POWER
++static const atomic_t task_power_enable = ATOMIC_INIT(1);
++#else
++static const atomic_t task_power_enable = ATOMIC_INIT(0);
++#endif
++
++long powerinsight_ioctl_cpu(unsigned int cmd, void __user *argp)
++{
++	int rc = 0;
++	powerinsight_info("Received ioctl: cmd=0x%X, size=%u, dir=%d, type=%d, nr=%d",
++		cmd, _IOC_SIZE(cmd), _IOC_DIR(cmd),
++		_IOC_TYPE(cmd), _IOC_NR(cmd));
++
++	// 使用 if-else 结构代替 switch
++	if (cmd == IOC_PROC_CPUTIME_ENABLE) {
++		rc = powerinsight_proc_cputime_enable(argp);
++		powerinsight_info("IOC_PROC_CPUTIME_ENABLE handled, result: %d", rc);
++	} else if (cmd == IOC_PROC_CPUTIME_GET) {
++		powerinsight_info("cputime get. Enable state: %d",
++			atomic_read(&proc_cputime_enable));
++		if (!atomic_read(&proc_cputime_enable)) {
++			powerinsight_err("Permission denied: stats not enabled");
++			return -EPERM;
++		}
++		rc = powerinsight_get_proc_cputime(argp);
++		powerinsight_info("IOC_PROC_CPUTIME_GET handled, result: %d", rc);
++	} else if (cmd == IOC_TASK_CPUPOWER_SUPPORT) {
++		rc = powerinsight_get_task_cpupower_enable(argp);
++		powerinsight_info("IOC_TASK_CPUPOWER_SUPPORT handled, result: %d", rc);
++	} else if (cmd == IOC_PROC_DECOMPOSE_SET) {
++		rc = powerinsight_set_proc_decompose(argp);
++		powerinsight_info("IOC_PROC_DECOMPOSE_SET handled, result: %d", rc);
++	} else {
++		powerinsight_err("Invalid ioctl command: 0x%x", cmd);
++		rc = -ENOTTY;
++	}
++
++	return rc;
++}
++
++static inline unsigned long long powerinsight_cputime_to_msecs(powerinsight_cputime_t time)
++{
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0))
++	return ((unsigned long long)ktime_to_ms(time));
++#else
++	return ((unsigned long long)jiffies_to_msecs(cputime_to_jiffies(time)));
++#endif
++}
++
++static inline bool powerinsight_is_proc_entry_decomposed(struct powerinsight_proc_entry *entry)
++{
++	return (entry->decomposed && entry->threads);
++}
++
++static void powerinsight_copy_name(char *to, const char *from, size_t len)
++{
++	char *p = NULL;
++
++	if (strlen(from) <= len) {
++		strncpy(to, from, len);
++		return;
++	}
++
++	p = strrchr(from, '/');
++	if (p != NULL && (*(p + 1) != '\0'))
++		strncpy(to, p + 1, len);
++	else
++		strncpy(to, from, len);
++}
++
++static struct powerinsight_proc_entry *powerinsight_get_avail_proc_entry(void)
++{
++	struct powerinsight_proc_entry *entry = NULL;
++
++	if ((proc_entry_avail_cnt > 0) && (proc_entry_avail_cnt <= MAX_PROC_AVAIL_COUNT)) {
++		entry = proc_entry_avail_pool[proc_entry_avail_cnt - 1];
++		proc_entry_avail_pool[proc_entry_avail_cnt - 1] = NULL;
++		proc_entry_avail_cnt--;
++	}
++
++	return entry;
++}
++
++static struct powerinsight_thread_entry *powerinsight_get_avail_thread_entry(void)
++{
++	struct powerinsight_thread_entry *entry = NULL;
++
++	if ((thread_entry_avail_cnt > 0) && (thread_entry_avail_cnt <= MAX_THREAD_AVAIL_COUNT)) {
++		entry = thread_entry_avail_pool[thread_entry_avail_cnt - 1];
++		thread_entry_avail_pool[thread_entry_avail_cnt - 1] = NULL;
++		thread_entry_avail_cnt--;
++	}
++
++	return entry;
++}
++
++static void powerinsight_free_proc_entry(struct powerinsight_proc_entry *entry)
++{
++	hash_del(&entry->hash);
++	powerinsight_free_dynamic_hashtable(entry->threads);
++	if (proc_entry_avail_cnt == MAX_PROC_AVAIL_COUNT) {
++		kfree(entry);
++		return;
++	}
++	memset(entry, 0, sizeof(struct powerinsight_proc_entry));
++	proc_entry_avail_pool[proc_entry_avail_cnt] = entry;
++	proc_entry_avail_cnt++;
++}
++
++static void powerinsight_free_thread_entry(struct powerinsight_thread_entry *entry)
++{
++	hash_del(&entry->hash);
++	if (thread_entry_avail_cnt == MAX_THREAD_AVAIL_COUNT) {
++		kfree(entry);
++		return;
++	}
++	memset(entry, 0, sizeof(struct powerinsight_thread_entry));
++	thread_entry_avail_pool[thread_entry_avail_cnt] = entry;
++	thread_entry_avail_cnt++;
++}
++
++static struct powerinsight_thread_entry *powerinsight_find_or_register_thread_entry_locked(pid_t pid,
++		const char *comm, struct powerinsight_proc_entry *entry)
++{
++	struct powerinsight_thread_entry *thread = NULL;
++
++	if (!powerinsight_is_proc_entry_decomposed(entry))
++		return NULL;
++
++	powerinsight_dynamic_hash_for_each_possible(entry->threads, thread, hash, pid) {
++		if (thread->pid == pid)
++			goto update_thread_name;
++	}
++
++	thread = powerinsight_get_avail_thread_entry();
++	if (!thread) {
++		thread = kzalloc(sizeof(struct powerinsight_thread_entry), GFP_ATOMIC);
++		if (!thread) {
++			powerinsight_err("Failed to allocate memory");
++			return NULL;
++		}
++	}
++	thread->pid = pid;
++	thread->state = POWERINSIGHT_STATE_ALIVE;
++	powerinsight_dynamic_hash_add(entry->threads, &thread->hash, pid);
++	atomic_inc(&active_count);
++
++update_thread_name:
++	snprintf(thread->name, NAME_LEN - 1, "%s_%s", entry->name, comm);
++
++	return thread;
++}
++
++static struct powerinsight_proc_entry *powerinsight_find_proc_entry_locked(pid_t tgid)
++{
++	struct powerinsight_proc_entry *entry = NULL;
++
++	powerinsight_hash_for_each_possible(proc_hash_table, entry, hash, tgid) {
++		if (entry->tgid == tgid)
++			return entry;
++	}
++
++	return NULL;
++}
++
++static struct powerinsight_proc_entry *powerinsight_register_proc_entry_locked(uid_t uid, pid_t tgid, bool cmdline, const char *name)
++{
++	struct powerinsight_proc_entry *entry = NULL;
++
++	entry = powerinsight_get_avail_proc_entry();
++	if (!entry) {
++		entry = kzalloc(sizeof(struct powerinsight_proc_entry), GFP_ATOMIC);
++		if (!entry) {
++			powerinsight_err("Failed to allocate memory");
++			return NULL;
++		}
++	}
++	entry->tgid = tgid;
++	entry->uid = uid;
++	entry->state = POWERINSIGHT_STATE_ALIVE;
++	entry->decomposed = false;
++	entry->cmdline = cmdline;
++	strncpy(entry->name, name, NAME_LEN - 1);
++	entry->threads = NULL;
++	powerinsight_hash_add(proc_hash_table, &entry->hash, tgid);
++	atomic_inc(&active_count);
++
++	return entry;
++}
++
++static struct powerinsight_proc_entry *powerinsight_find_or_register_proc_entry_locked(pid_t tgid, struct task_struct *task)
++{
++	uid_t uid;
++	const char *name = NULL;
++	struct powerinsight_proc_entry *entry = NULL;
++
++	name = powerinsight_get_task_normalized_name(task);
++	uid = from_kuid_munged(current_user_ns(), task_uid(task));
++	entry = powerinsight_find_proc_entry_locked(tgid);
++	if (entry == NULL)
++		return powerinsight_register_proc_entry_locked(uid, tgid, powerinsight_is_kthread(task), name);
++
++	// always update uid and name because they are mutable sometimes.
++	entry->uid = uid;
++	if (!entry->cmdline && strncmp(entry->name, name, NAME_LEN - 1))
++		strncpy(entry->name, name, NAME_LEN - 1);
++
++	return entry;
++}
++
++void powerinsight_set_proc_entry_decompose(pid_t tgid, struct task_struct *task, const char *name)
++{
++	struct powerinsight_proc_entry *entry = NULL;
++
++	mutex_lock(&powerinsight_proc_lock);
++	entry = powerinsight_find_or_register_proc_entry_locked(tgid, task);
++	if (!entry)
++		goto out;
++
++	entry->threads = powerinsight_alloc_dynamic_hashtable(THREAD_HASH_BITS);
++	if (entry->threads) {
++		entry->decomposed = true;
++		entry->cmdline = true;
++		strncpy(entry->name, name, NAME_LEN - 1);
++		powerinsight_info("Set proc entry decomposed, tgid: %d, %s", entry->tgid, entry->name);
++	}
++
++out:
++	mutex_unlock(&powerinsight_proc_lock);
++}
++
++/*
++ * To avoid extending the RCU grace period for an unbounded amount of time,
++ * periodically exit the critical section and enter a new one.
++ * For preemptible RCU it is sufficient to call rcu_read_unlock in order
++ * to exit the grace period. For classic RCU, a reschedule is required.
++ */
++static bool powerinsight_rcu_lock_break(struct task_struct *g, struct task_struct *t)
++{
++	bool can_cont = true;
++
++	get_task_struct(g);
++	get_task_struct(t);
++	rcu_read_unlock();
++	cond_resched();
++	rcu_read_lock();
++	can_cont = pid_alive(g) && pid_alive(t);
++	put_task_struct(t);
++	put_task_struct(g);
++
++	return can_cont;
++}
++
++static int powerinsight_get_stats(struct powerinsight_cpu_stats *stats)
++{
++    unsigned long bkt, tbkt;
++    struct powerinsight_proc_entry *entry = NULL;
++    struct powerinsight_thread_entry *thread = NULL;
++    struct task_struct *task = NULL, *temp = NULL;
++    powerinsight_cputime_t utime, stime, time;
++    unsigned long last_break;
++    u64 cal_time;
++    int proc_cnt = 0;
++    
++    // 初始化输出结构
++    memset(stats, 0, sizeof(struct powerinsight_cpu_stats));
++    
++    powerinsight_info("Collecting CPU stats...");
++    
++    // 第一部分：收集死进程/线程的统计信息
++    mutex_lock(&powerinsight_proc_lock);
++    
++    powerinsight_hash_for_each(proc_hash_table, bkt, entry, hash) {
++        bool decomposed = powerinsight_is_proc_entry_decomposed(entry);
++        
++        // 处理死线程
++        if (decomposed) {
++            powerinsight_dynamic_hash_for_each(entry->threads, tbkt, thread, hash) {
++                if (!powerinsight_check_entry_state(thread, POWERINSIGHT_STATE_DEAD) ||
++                    thread->time == 0)
++                    continue;
++                
++                // 添加到输出
++                if (stats->count < MAX_STAT_ENTRIES) {
++                    stats->entries[stats->count].uid = entry->uid;
++                    stats->entries[stats->count].pid = thread->pid;
++                    stats->entries[stats->count].time = powerinsight_cputime_to_msecs(thread->time);
++                    #ifdef CONFIG_POWERINSIGHT_TASK_CPU_POWER
++                    stats->entries[stats->count].power = thread->power;
++                    #endif
++                    stats->entries[stats->count].cmdline = CMDLINE_THREAD;
++                    powerinsight_copy_name(stats->entries[stats->count].name, thread->name, NAME_LEN - 1);
++                    stats->count++;
++                }
++                
++                // 清除死线程
++                powerinsight_free_thread_entry(thread);
++            }
++        }
++        
++        // 处理死进程
++        if (!powerinsight_check_entry_state(entry, POWERINSIGHT_STATE_DEAD) ||
++            entry->dead_time == 0)
++            continue;
++        
++        // 添加到输出
++        if (stats->count < MAX_STAT_ENTRIES) {
++            stats->entries[stats->count].uid = entry->uid;
++            stats->entries[stats->count].pid = entry->tgid;
++            stats->entries[stats->count].time = powerinsight_cputime_to_msecs(entry->dead_time);
++            #ifdef CONFIG_POWERINSIGHT_TASK_CPU_POWER
++            stats->entries[stats->count].power = entry->dead_power;
++            #endif
++            stats->entries[stats->count].cmdline = entry->cmdline ? CMDLINE_PROCESS : CMDLINE_NEED_TO_GET;
++            powerinsight_copy_name(stats->entries[stats->count].name, entry->name, NAME_LEN - 1);
++            stats->count++;
++        }
++        
++        // 清除死进程
++        if (!decomposed || powerinsight_dynamic_hash_empty(entry->threads)) {
++            powerinsight_free_proc_entry(entry);
++        }
++    }
++    
++    atomic_set(&dead_count, 0);
++    powerinsight_info("Collected %d dead processes/threads", stats->count);
++    
++    // 第二部分：更新活动进程/线程的统计信息
++    update_active_succ = true;
++    rcu_read_lock();
++    cal_time = ktime_get_ns();
++    last_break = jiffies;
++    
++    for_each_process_thread(temp, task) {
++        pid_t tgid;
++        struct powerinsight_thread_entry *thread_entry = NULL;
++        
++        if (!powerinsight_is_task_alive(task))
++            continue;
++        
++        tgid = powerinsight_get_task_normalized_tgid(task);
++        
++        // 定期释放RCU锁防止阻塞太久
++        if (((proc_cnt % 10) == 0) && 
++            time_is_before_jiffies(last_break + RCU_LOCK_BREAK_TIMEOUT)) {
++            if (!powerinsight_rcu_lock_break(temp, task)) {
++                powerinsight_err("Cannot continue to update cpu stats");
++                update_active_succ = false;
++                break;
++            }
++            last_break = jiffies;
++        }
++        proc_cnt++;
++        
++        // 查找或创建进程条目
++        if (!entry || entry->tgid != tgid) {
++            entry = powerinsight_find_or_register_proc_entry_locked(tgid, task);
++            if (!entry) {
++                powerinsight_err("Failed to find/create proc entry for tgid %d", tgid);
++                continue;
++            }
++        }
++        
++        // 获取任务CPU时间
++        task_cputime_adjusted(task, &utime, &stime);
++        time = utime + stime;
++        
++        // 更新进程统计
++        if (!powerinsight_check_entry_state(entry, POWERINSIGHT_STATE_DEAD)) {
++            entry->state = POWERINSIGHT_STATE_ALIVE;
++            entry->active_time += time;
++            #ifdef CONFIG_POWERINSIGHT_TASK_CPU_POWER
++            entry->active_power += task->cpu_power;
++            #endif
++        }
++        
++        // 处理线程
++        thread_entry = powerinsight_find_or_register_thread_entry_locked(
++            task->pid, task->comm, entry);
++        
++        if (thread_entry && 
++            !powerinsight_check_entry_state(thread_entry, POWERINSIGHT_STATE_DEAD)) {
++            thread_entry->state = POWERINSIGHT_STATE_ALIVE;
++            thread_entry->time = time;
++            #ifdef CONFIG_POWERINSIGHT_TASK_CPU_POWER
++            thread_entry->power = task->cpu_power;
++            #endif
++        }
++    }
++    
++    powerinsight_info("CPU stats update took %lld ms", 
++                     (ktime_get_ns() - cal_time) / NSEC_PER_MSEC);
++    rcu_read_unlock();
++    
++    // 第三部分：收集活动进程/线程的统计信息
++    powerinsight_hash_for_each(proc_hash_table, bkt, entry, hash) {
++        // 跳过未正确更新的条目
++        if (powerinsight_check_entry_state(entry, POWERINSIGHT_STATE_UNSETTLED) ||
++            (!update_active_succ && 
++             powerinsight_check_entry_state(entry, POWERINSIGHT_STATE_ALIVE)) ||
++            entry->active_time == 0) {
++            continue;
++        }
++        
++        // 处理未分解的进程
++        if (!powerinsight_is_proc_entry_decomposed(entry)) {
++            if (stats->count < MAX_STAT_ENTRIES) {
++                stats->entries[stats->count].uid = entry->uid;
++                stats->entries[stats->count].pid = entry->tgid;
++                stats->entries[stats->count].time = powerinsight_cputime_to_msecs(entry->active_time);
++                #ifdef CONFIG_POWERINSIGHT_TASK_CPU_POWER
++                stats->entries[stats->count].power = entry->active_power;
++                #endif
++                stats->entries[stats->count].cmdline = entry->cmdline ? CMDLINE_PROCESS : CMDLINE_NEED_TO_GET;
++                powerinsight_copy_name(stats->entries[stats->count].name, entry->name, NAME_LEN - 1);
++                stats->count++;
++            }
++            continue;
++        }
++        
++        // 处理线程
++        powerinsight_dynamic_hash_for_each(entry->threads, tbkt, thread, hash) {
++            if (powerinsight_check_entry_state(thread, POWERINSIGHT_STATE_UNSETTLED) ||
++                (!update_active_succ && 
++                 powerinsight_check_entry_state(thread, POWERINSIGHT_STATE_ALIVE)) ||
++                thread->time == 0) {
++                continue;
++            }
++            
++            if (stats->count < MAX_STAT_ENTRIES) {
++                stats->entries[stats->count].uid = entry->uid;
++                stats->entries[stats->count].pid = thread->pid;
++                stats->entries[stats->count].time = powerinsight_cputime_to_msecs(thread->time);
++                #ifdef CONFIG_POWERINSIGHT_TASK_CPU_POWER
++                stats->entries[stats->count].power = thread->power;
++                #endif
++                stats->entries[stats->count].cmdline = CMDLINE_THREAD;
++                powerinsight_copy_name(stats->entries[stats->count].name, thread->name, NAME_LEN - 1);
++                stats->count++;
++            }
++        }
++    }
++    
++    powerinsight_info("Total collected stats: %d entries", stats->count);
++    mutex_unlock(&powerinsight_proc_lock);
++    
++    return stats->count > 0 ? 0 : -ENODATA;
++}
++
++/*
++ * if there are dead processes in the list,
++ * we should clear these dead processes
++ * in case of pid reused
++ */
++static int powerinsight_get_proc_cputime(void __user *argp)
++{
++	int ret = 0;
++	struct powerinsight_cpu_stats *stats;
++	struct ioctl_memfd_request req;
++	if (!atomic_read(&proc_cputime_enable)) {
++		powerinsight_info("IOC_PROC_CPUTIME_REQUEST denied: stats disabled");
++		return -EPERM;
++	}
++
++	// 从用户空间获取结构体
++	if (copy_from_user(&req, argp, sizeof(req))) {
++		powerinsight_err("Failed to copy request from user space");
++		return -EFAULT;
++	}
++
++	// 获取CPU统计信息
++	stats = kmalloc(sizeof(struct powerinsight_cpu_stats), GFP_KERNEL);
++	if (!stats) {
++		powerinsight_err("Failed to allocate memory for CPU stats");
++		return -ENOMEM;
++	}
++	memset(stats, 0, sizeof(struct powerinsight_cpu_stats));
++	ret = powerinsight_get_stats(stats);
++	if (ret < 0) {
++		powerinsight_err("Failed to get CPU stats: %d", ret);
++		kfree(stats);
++		return ret;
++	}
++
++	// 写回用户空间指针
++	if (copy_to_user(req.user_ptr, stats, sizeof(struct powerinsight_cpu_stats))) {
++		powerinsight_err("Failed to copy stats to user space");
++		ret = -EFAULT;
++	} else {
++		ret = stats->count;
++	}
++	kfree(stats);
++	return ret;
++}
++
++static void powerinsight_proc_cputime_reset(void)
++{
++	int i;
++	unsigned long bkt, tbkt;
++	struct powerinsight_proc_entry *entry = NULL;
++	struct powerinsight_thread_entry *thread = NULL;
++	struct hlist_node *tmp = NULL, *ttmp = NULL;
++
++	mutex_lock(&powerinsight_proc_lock);
++	powerinsight_hash_for_each_safe(proc_hash_table, bkt, tmp, entry, hash) {
++		if (powerinsight_is_proc_entry_decomposed(entry)) {
++			powerinsight_dynamic_hash_for_each_safe(entry->threads, tbkt, ttmp, thread, hash)
++				powerinsight_free_thread_entry(thread);
++		}
++		powerinsight_free_proc_entry(entry);
++	}
++	for (i = 0; i < MAX_PROC_AVAIL_COUNT; i++) {
++		if (proc_entry_avail_pool[i])
++			kfree(proc_entry_avail_pool[i]);
++	}
++	for (i = 0; i < MAX_THREAD_AVAIL_COUNT; i++) {
++		if (thread_entry_avail_pool[i])
++			kfree(thread_entry_avail_pool[i]);
++	}
++	atomic_set(&dead_count, 0);
++	atomic_set(&active_count, 0);
++	atomic_set(&proc_cputime_enable, 0);
++	powerinsight_hash_init(proc_hash_table);
++	powerinsightd_tgid = -1;
++	proc_entry_avail_cnt = 0;
++	thread_entry_avail_cnt = 0;
++	memset(proc_entry_avail_pool, 0, sizeof(proc_entry_avail_pool));
++	memset(thread_entry_avail_pool, 0, sizeof(thread_entry_avail_pool));
++	mutex_unlock(&powerinsight_proc_lock);
++	powerinsight_info("cpu process stats reset");
++}
++
++static bool is_same_process(const struct powerinsight_proc_entry *entry, struct task_struct *task)
++{
++	uid_t uid;
++
++	if (!powerinsight_check_entry_state(entry, POWERINSIGHT_STATE_DEAD))
++		return true;
++
++	// pid has been reused by another task
++	if (unlikely(entry->tgid == task->pid) || powerinsight_is_task_alive(task->group_leader))
++		return false;
++
++	uid = from_kuid_munged(current_user_ns(), task_uid(task));
++	if (uid != entry->uid)
++		return false;
++
++	return true;
++}
++
++static void powerinsight_update_proc_dead(struct powerinsight_proc_entry *entry, struct task_struct *task, powerinsight_cputime_t time)
++{
++	if (!is_same_process(entry, task))
++		return;
++
++	entry->dead_time += time;
++#ifdef CONFIG_POWERINSIGHT_TASK_CPU_POWER
++	if (task->cpu_power != ULLONG_MAX)
++		entry->dead_power += task->cpu_power;
++#endif
++
++	// process has died
++	if ((entry->tgid == task->pid) && !powerinsight_check_entry_state(entry, POWERINSIGHT_STATE_DEAD)) {
++		entry->state = POWERINSIGHT_STATE_DEAD;
++		atomic_dec(&active_count);
++		atomic_inc(&dead_count);
++	}
++}
++
++static void powerinsight_update_thread_dead(struct powerinsight_thread_entry *thread, struct task_struct *task, powerinsight_cputime_t time)
++{
++	if (powerinsight_check_entry_state(thread, POWERINSIGHT_STATE_DEAD))
++		return;
++
++	thread->time = time;
++#ifdef CONFIG_POWERINSIGHT_TASK_CPU_POWER
++	if (task->cpu_power != ULLONG_MAX)
++		thread->power = task->cpu_power;
++#endif
++	thread->state = POWERINSIGHT_STATE_DEAD;
++	atomic_dec(&active_count);
++	atomic_inc(&dead_count);
++}
++
++static int powerinsight_process_notifier(struct notifier_block __always_unused *self,
++	unsigned long __always_unused cmd, void *v)
++{
++	struct task_struct *task = v;
++	pid_t tgid;
++	struct powerinsight_proc_entry *entry = NULL;
++	struct powerinsight_thread_entry *thread = NULL;
++	char cmdline[CMDLINE_LEN] = {0};
++	powerinsight_cputime_t utime, stime, time;
++	bool group_dying = false, decomposed = false;
++
++	if (task == NULL || !atomic_read(&proc_cputime_enable))
++		return NOTIFY_OK;
++
++	group_dying = powerinsight_thread_group_dying(task);
++	tgid = powerinsight_get_task_normalized_tgid(task);
++	if (!powerinsight_is_kthread(task) && group_dying) {
++		if (powerinsight_get_cmdline(task, cmdline, CMDLINE_LEN) < 0)
++			cmdline[0] = '\0';
++	}
++
++	// powerinsight_info("Processing process notifier for tgid: %d, pid: %d", tgid, task->pid);
++	mutex_lock(&powerinsight_proc_lock);
++	if (group_dying || powerinsight_is_task_alive(task->group_leader)) {
++		entry = powerinsight_find_or_register_proc_entry_locked(tgid, task);
++	} else {
++		entry = powerinsight_find_proc_entry_locked(tgid);
++	}
++	if (entry == NULL)
++		goto exit;
++	if (strlen(cmdline) > 0) {
++		powerinsight_copy_name(entry->name, cmdline, NAME_LEN - 1);
++		entry->cmdline = true;
++	}
++	decomposed = powerinsight_is_proc_entry_decomposed(entry);
++	task_cputime_adjusted(task, &utime, &stime);
++	time = utime + stime;
++	powerinsight_update_proc_dead(entry, task, time);
++	thread = powerinsight_find_or_register_thread_entry_locked(task->pid, task->comm, entry);
++	if (thread)
++		powerinsight_update_thread_dead(thread, task, time);
++
++	// powerinsight_info("Updated stats for tgid: %d, pid: %d, time: %llu", tgid, task->pid, time);
++
++exit:
++	mutex_unlock(&powerinsight_proc_lock);
++	if (group_dying && !powerinsight_is_kernel_tgid(tgid)) {
++		if (unlikely(decomposed))
++			powerinsight_remove_proc_decompose(tgid);
++		if (unlikely(tgid == powerinsightd_tgid))
++			powerinsight_proc_cputime_reset();
++	}
++
++	return NOTIFY_OK;
++}
++
++static struct notifier_block process_notifier_block = {
++	.notifier_call	= powerinsight_process_notifier,
++	.priority = INT_MAX,
++};
++
++
++static int powerinsight_proc_cputime_enable(void __user *argp)
++{
++	int ret;
++	int enable = 0;
++
++	ret = get_enable_value(argp, &enable);
++	if (ret == 0) {
++        powerinsightd_tgid = current->tgid;
++        atomic_set(&proc_cputime_enable, enable ? 1 : 0);
++        
++        // 添加详细日志
++        powerinsight_info("CPU stats %s by process %d (%s)",
++                         enable ? "enabled" : "disabled",
++                         current->tgid, current->comm);
++        powerinsight_info("Current enable state: %d", 
++                         atomic_read(&proc_cputime_enable));
++    } else {
++        powerinsight_err("Failed to get enable value: %d", ret);
++    }
++
++
++	return ret;
++}
++
++static int powerinsight_get_task_cpupower_enable(void __user *argp)
++{
++	int enable;
++
++	enable = !!atomic_read(&task_power_enable);
++	if (copy_to_user(argp, &enable, sizeof(int)))
++		return -EFAULT;
++
++	return 0;
++}
++
++void powerinsight_proc_cputime_init(void)
++{
++	int ret;
++
++	powerinsight_proc_cputime_reset();
++	ret = profile_event_register(PROFILE_TASK_EXIT, &process_notifier_block);
++	if (ret)
++		powerinsight_err("Failed to register task exit notifier");
++}
++
++void powerinsight_proc_cputime_exit(void)
++{
++	profile_event_unregister(PROFILE_TASK_EXIT, &process_notifier_block);
++	powerinsight_proc_cputime_reset();
++}
+diff --git a/drivers/powerinsight/common/powerinsight_cpu_stats.h b/drivers/powerinsight/common/powerinsight_cpu_stats.h
+new file mode 100644
+index 0000000..49e370e
+--- /dev/null
++++ b/drivers/powerinsight/common/powerinsight_cpu_stats.h
+@@ -0,0 +1,9 @@
++#ifndef POWERINSIGHT_CPU_STATS_H
++#define POWERINSIGHT_CPU_STATS_H
++#include <linux/sched.h>
++
++void powerinsight_proc_cputime_init(void);
++void powerinsight_proc_cputime_exit(void);
++long powerinsight_ioctl_cpu(unsigned int cmd, void __user *argp);
++
++#endif // POWERINSIGHT_CPU_STATS_H
+diff --git a/drivers/powerinsight/common/powerinsight_gpu.h b/drivers/powerinsight/common/powerinsight_gpu.h
+new file mode 100644
+index 0000000..af1f075
+--- /dev/null
++++ b/drivers/powerinsight/common/powerinsight_gpu.h
+@@ -0,0 +1,22 @@
++#ifndef POWERINSIGHT_GPU_H
++#define POWERINSIGHT_GPU_H
++
++#include <linux/types.h>
++
++struct powerinsight_gpu_freq_info {
++	int64_t freq;
++	int64_t run_time;
++	int64_t idle_time;
++} __packed;
++
++typedef int (*powerinsight_gpu_enable_fn_t)(int enable);
++typedef int (*powerinsight_gpu_freq_stats_fn_t)(struct powerinsight_gpu_freq_info *data, int num);
++typedef int (*powerinsight_get_gpu_freq_num_fn_t)(void);
++
++struct powerinsight_gpu_stats_ops {
++	powerinsight_gpu_enable_fn_t enable;
++	powerinsight_gpu_freq_stats_fn_t get_stats;
++	powerinsight_get_gpu_freq_num_fn_t get_num;
++};
++
++#endif // POWERINSIGHT_GPU_H
+diff --git a/drivers/powerinsight/common/powerinsight_gpu_stats.c b/drivers/powerinsight/common/powerinsight_gpu_stats.c
+new file mode 100644
+index 0000000..3202781
+--- /dev/null
++++ b/drivers/powerinsight/common/powerinsight_gpu_stats.c
+@@ -0,0 +1,183 @@
++#include "powerinsight_gpu_stats.h"
++
++#include <linux/slab.h>
++#include "utils/powerinsight_utils.h"
++#include "powerinsight_ioctl.h"
++
++#define IOC_GPU_ENABLE POWERINSIGHT_GPU_DIR_IOC(_IOC_WRITE, 1, int)
++#define IOC_GPU_INFO_GET POWERINSIGHT_GPU_DIR_IOC(_IOC_READ, 2, struct powerinsight_gpu_stats)
++
++static int powerinsight_set_gpu_enable(void __user *argp);
++static int powerinsight_get_gpu_info(void __user *argp);
++
++static DEFINE_MUTEX(gpu_lock);
++static int freq_num = 0;
++static struct powerinsight_gpu_freq_info *freq_stats = NULL;
++static struct powerinsight_gpu_stats_ops *stats_op = NULL;
++
++long powerinsight_ioctl_gpu(unsigned int cmd, void __user *argp)
++{
++	int rc = 0;
++
++	switch (cmd) {
++	case IOC_GPU_ENABLE:
++		rc = powerinsight_set_gpu_enable(argp);
++		break;
++	case IOC_GPU_INFO_GET:
++		rc = powerinsight_get_gpu_info(argp);
++		break;
++	default:
++		rc = -EINVAL;
++		break;
++	}
++
++	return rc;
++}
++
++
++static void powerinsight_reset_gpu_stats(void)
++{
++	mutex_lock(&gpu_lock);
++	if (freq_stats) {
++		kfree(freq_stats);
++		freq_stats = NULL;
++	}
++	mutex_unlock(&gpu_lock);
++	freq_num = 0;
++	stats_op = NULL;
++}
++
++int powerinsight_set_gpu_enable(void __user *argp)
++{
++	int enable = 1;
++
++	if (!stats_op)
++		return -EOPNOTSUPP;
++
++	if (!stats_op->enable)
++		return -EOPNOTSUPP;
++
++	if (!stats_op->get_num)
++		return -EOPNOTSUPP;
++
++	if (get_enable_value(argp, &enable)) {
++		pr_err("Failed to get value from user");
++		goto enable_failed;
++	}
++
++	if (stats_op->enable(enable)) {
++		pr_err("Failed to enable stats");
++		goto enable_failed;
++	}
++
++	if (enable) {
++		freq_num = stats_op->get_num();
++		if (freq_num <= 0) {
++			pr_err("Failed to get freq num: %d", freq_num);
++			goto init_failed;
++		}
++	} else {
++		powerinsight_reset_gpu_stats();
++	}
++
++	return 0;
++
++init_failed:
++	(void)stats_op->enable(0);
++
++enable_failed:
++	powerinsight_gpu_unregister_ops();
++	return -EFAULT;
++}
++
++static void powerinsight_add_gpu_delta_stats(
++	struct powerinsight_gpu_stats *stats, int64_t freq, int64_t run_time, int64_t idle_time)
++{
++	if (unlikely((stats->num < 0) || (stats->num >= POWERINSIGHT_GPU_FREQ_MAX_SIZE))) {
++		return;
++	}
++
++	if ((run_time <= 0) && (idle_time <= 0)) {
++		return;
++	}
++
++	stats->array[stats->num].run_time = (run_time > 0) ? run_time : 0;
++	stats->array[stats->num].idle_time = (idle_time > 0) ? idle_time : 0;
++	stats->array[stats->num].freq = freq;
++	stats->num++;
++}
++
++int powerinsight_get_gpu_info(void __user *argp)
++{
++	int i;
++	struct powerinsight_gpu_freq_info *new_stats = NULL;
++	struct powerinsight_gpu_stats delta_stats;
++
++	if (!stats_op || !stats_op->get_num || !stats_op->get_stats || (freq_num <= 0)) {
++		pr_err("GPU stats not supported");
++		return -EOPNOTSUPP;
++	}
++
++	new_stats = kzalloc(freq_num * sizeof(struct powerinsight_gpu_freq_info), GFP_KERNEL);
++	if (!new_stats) {
++		pr_err("Failed to alloc");
++		return -ENOMEM;
++	}
++
++	if (stats_op->get_stats(new_stats, freq_num)) {
++		pr_err("Failed to get stats");
++		kfree(new_stats);
++		return -EFAULT;
++	}
++
++	mutex_lock(&gpu_lock);
++	memset(&delta_stats, 0, sizeof(struct powerinsight_gpu_stats));
++	for (i = 0; i < freq_num; i++) {
++		if (new_stats[i].freq <= 0)
++			continue;
++
++		if (freq_stats && (freq_stats[i].freq == new_stats[i].freq)) {
++			powerinsight_add_gpu_delta_stats(&delta_stats, new_stats[i].freq,
++				new_stats[i].run_time - freq_stats[i].run_time,
++				new_stats[i].idle_time - freq_stats[i].idle_time);
++		} else {
++			powerinsight_add_gpu_delta_stats(&delta_stats, new_stats[i].freq,
++				new_stats[i].run_time, new_stats[i].idle_time);
++		}
++	}
++	if (freq_stats) {
++		kfree(freq_stats);
++	}
++	freq_stats = new_stats;
++	mutex_unlock(&gpu_lock);
++
++	if (delta_stats.num > 0) {
++		if (unlikely(copy_to_user(argp, &delta_stats, sizeof(struct powerinsight_gpu_stats))))
++			return -EFAULT;
++	}
++
++	return 0;
++}
++
++int powerinsight_gpu_register_ops(struct powerinsight_gpu_stats_ops *op)
++{
++	if (!stats_op)
++		stats_op = op;
++	return 0;
++}
++
++int powerinsight_gpu_unregister_ops(void)
++{
++	if (stats_op)
++		stats_op = NULL;
++	return 0;
++}
++
++void powerinsight_gpu_stats_init(void)
++{
++}
++
++void powerinsight_gpu_stats_exit(void)
++{
++	powerinsight_reset_gpu_stats();
++}
+diff --git a/drivers/powerinsight/common/powerinsight_gpu_stats.h b/drivers/powerinsight/common/powerinsight_gpu_stats.h
+new file mode 100644
+index 0000000..18c60f9
+--- /dev/null
++++ b/drivers/powerinsight/common/powerinsight_gpu_stats.h
+@@ -0,0 +1,19 @@
++#ifndef POWERINSIGHT_GPU_STATS_H
++#define POWERINSIGHT_GPU_STATS_H
++
++#include "powerinsight_gpu.h"
++
++#define POWERINSIGHT_GPU_FREQ_MAX_SIZE		20
++
++struct powerinsight_gpu_stats {
++	int32_t num;
++	struct powerinsight_gpu_freq_info array[POWERINSIGHT_GPU_FREQ_MAX_SIZE];
++} __packed;
++
++long powerinsight_ioctl_gpu(unsigned int cmd, void __user *argp);
++void powerinsight_gpu_stats_init(void);
++void powerinsight_gpu_stats_exit(void);
++int powerinsight_gpu_register_ops(struct powerinsight_gpu_stats_ops *op);
++int powerinsight_gpu_unregister_ops(void);
++
++#endif // POWERINSIGHT_GPU_STATS_H
+diff --git a/drivers/powerinsight/common/powerinsight_ioctl.h b/drivers/powerinsight/common/powerinsight_ioctl.h
+new file mode 100644
+index 0000000..aa219f9
+--- /dev/null
++++ b/drivers/powerinsight/common/powerinsight_ioctl.h
+@@ -0,0 +1,45 @@
++#ifndef POWERINSIGHT_IOCTL_H
++#define POWERINSIGHT_IOCTL_H
++
++#include <linux/ioctl.h>
++#include <linux/sched.h>
++
++#define PREFIX_LEN 32
++#define NAME_LEN (PREFIX_LEN + TASK_COMM_LEN)
++#define MAX_STAT_ENTRIES 1000
++
++#define POWERINSIGHT_DIR_IOC(dir, type, nr, param) \
++    _IOC(dir, POWERINSIGHT_IOC_##type, nr, sizeof(param))
++
++#define POWERINSIGHT_CPU_DIR_IOC(dir, nr, param) \
++    POWERINSIGHT_DIR_IOC(dir, CPU, nr, param)
++#define POWERINSIGHT_GPU_DIR_IOC(dir, nr, param) \
++    POWERINSIGHT_DIR_IOC(dir, GPU, nr, param)
++#define POWERINSIGHT_UTILS_DIR_IOC(dir, nr, param) \
++	POWERINSIGHT_DIR_IOC(dir, UTILS, nr, param)
++
++enum powerinsight_ioctl_type_t {
++	POWERINSIGHT_IOC_GPU = 0,
++	POWERINSIGHT_IOC_CPU = 1,
++	POWERINSIGHT_IOC_UTILS = 2,
++};
++
++struct powerinsight_cputime {
++	uid_t uid;
++	pid_t pid;
++	unsigned long long time;
++	unsigned long long power;
++	unsigned char cmdline;
++	char name[NAME_LEN];
++} __packed;
++
++struct powerinsight_cpu_stats {
++	int count;
++	struct powerinsight_cputime entries[MAX_STAT_ENTRIES];
++};
++
++struct ioctl_memfd_request {
++    void __user *user_ptr; // mmap 映射地址
++};
++
++#endif // POWERINSIGHT_IOCTL_H
+diff --git a/drivers/powerinsight/common/powerinsight_plat.h b/drivers/powerinsight/common/powerinsight_plat.h
+new file mode 100644
+index 0000000..0f2a167
+--- /dev/null
++++ b/drivers/powerinsight/common/powerinsight_plat.h
+@@ -0,0 +1,13 @@
++#ifndef POWERINSIGHT_PLAT_H
++#define POWERINSIGHT_PLAT_H
++
++#include "powerinsight_gpu.h"
++
++enum powerinsight_module_t {
++	POWERINSIGHT_MODULE_GPU,
++};
++
++int powerinsight_register_module_ops(enum powerinsight_module_t module, void *mops);
++int powerinsight_unregister_module_ops(enum powerinsight_module_t module);
++
++#endif // POWERINSIGHT_PLAT_H
+diff --git a/drivers/powerinsight/common/utils/Makefile b/drivers/powerinsight/common/utils/Makefile
+new file mode 100644
+index 0000000..cd2d335
+--- /dev/null
++++ b/drivers/powerinsight/common/utils/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0
++obj-y += powerinsight_hashtable.o
++obj-y += powerinsight_utils.o
+diff --git a/drivers/powerinsight/common/utils/powerinsight_hashtable.c b/drivers/powerinsight/common/utils/powerinsight_hashtable.c
+new file mode 100644
+index 0000000..22ee6c4
+--- /dev/null
++++ b/drivers/powerinsight/common/utils/powerinsight_hashtable.c
+@@ -0,0 +1,45 @@
++#include "powerinsight_hashtable.h"
++
++#include "linux/slab.h"
++
++#include "powerinsight_utils.h"
++
++struct powerinsight_dynamic_hashtable *powerinsight_alloc_dynamic_hashtable(uint32_t bits)
++{
++	size_t size, hash_size;
++	struct powerinsight_dynamic_hashtable *htable = NULL;
++
++	if (bits > 20) {
++		powerinsight_err("Too big bits: %u", bits);
++		return NULL;
++	}
++	htable = kzalloc(sizeof(struct powerinsight_dynamic_hashtable), GFP_ATOMIC);
++	if (!htable)
++		return htable;
++
++	htable->bits = bits;
++	hash_size = BIT(bits);
++	size = sizeof(struct hlist_head) * hash_size;
++	htable->head = kzalloc(size, GFP_ATOMIC);
++	if (!htable->head) {
++		kfree(htable);
++		htable = NULL;
++		return htable;
++	}
++	__hash_init(htable->head, hash_size);
++
++	return htable;
++}
++
++void powerinsight_free_dynamic_hashtable(struct powerinsight_dynamic_hashtable *htable)
++{
++	if (!htable)
++		return;
++
++	if (htable->head) {
++		powerinsight_err("free head");
++		kfree(htable->head);
++	}
++	kfree(htable);
++	powerinsight_err("free hashtable");
++}
+diff --git a/drivers/powerinsight/common/utils/powerinsight_hashtable.h b/drivers/powerinsight/common/utils/powerinsight_hashtable.h
+new file mode 100644
+index 0000000..5966f81
+--- /dev/null
++++ b/drivers/powerinsight/common/utils/powerinsight_hashtable.h
+@@ -0,0 +1,36 @@
++#ifndef POWERINSIGHT_HASHTABLE_H
++#define POWERINSIGHT_HASHTABLE_H
++
++#include <linux/types.h>
++#include <linux/hashtable.h>
++
++#define DECLARE_POWERINSIGHT_HASHTABLE(htable, bits)		DECLARE_HASHTABLE(htable, bits)
++#define powerinsight_hash_init(htable)					hash_init(htable)
++#define powerinsight_hash_add(htable, node, key)			hash_add(htable, node, key)
++#define powerinsight_hash_for_each(htable, bkt, obj, member)		hash_for_each(htable, bkt, obj, member)
++#define powerinsight_hash_for_each_safe(htable, bkt, tmp, obj, member)	hash_for_each_safe(htable, bkt, tmp, obj, member)
++#define powerinsight_hash_for_each_possible(htable, obj, member, key)	hash_for_each_possible(htable, obj, member, key)
++
++#define POWERINSIGHT_DYNAMIC_HASH_BITS(htable)		((htable)->bits)
++#define POWERINSIGHT_DYNAMIC_HASH_SIZE(htable)		BIT(POWERINSIGHT_DYNAMIC_HASH_BITS(htable))
++#define powerinsight_dynamic_hash_empty(htable)	__hash_empty((htable)->head, POWERINSIGHT_DYNAMIC_HASH_SIZE(htable))
++#define powerinsight_dynamic_hash_add(htable, node, key) \
++	hlist_add_head(node, &(htable)->head[hash_min(key, POWERINSIGHT_DYNAMIC_HASH_BITS(htable))])
++#define powerinsight_dynamic_hash_for_each(htable, bkt, obj, member) \
++	for ((bkt) = 0, (obj) = NULL; (obj) == NULL && (bkt) < POWERINSIGHT_DYNAMIC_HASH_SIZE(htable); (bkt)++) \
++		hlist_for_each_entry((obj), &(htable)->head[bkt], member)
++#define powerinsight_dynamic_hash_for_each_safe(htable, bkt, tmp, obj, member) \
++	for ((bkt) = 0, (obj) = NULL; (obj) == NULL && (bkt) < POWERINSIGHT_DYNAMIC_HASH_SIZE(htable); (bkt)++) \
++		hlist_for_each_entry_safe((obj), (tmp), &(htable)->head[bkt], member)
++#define powerinsight_dynamic_hash_for_each_possible(htable, obj, member, key) \
++	hlist_for_each_entry((obj), &(htable)->head[hash_min(key, POWERINSIGHT_DYNAMIC_HASH_BITS(htable))], member)
++
++struct powerinsight_dynamic_hashtable {
++	uint32_t bits;
++	struct hlist_head *head;
++};
++
++struct powerinsight_dynamic_hashtable *powerinsight_alloc_dynamic_hashtable(uint32_t bits);
++void powerinsight_free_dynamic_hashtable(struct powerinsight_dynamic_hashtable *htable);
++
++#endif // POWERINSIGHT_HASHTABLE_H
+diff --git a/drivers/powerinsight/common/utils/powerinsight_utils.c b/drivers/powerinsight/common/utils/powerinsight_utils.c
+new file mode 100644
+index 0000000..2781155
+--- /dev/null
++++ b/drivers/powerinsight/common/utils/powerinsight_utils.c
+@@ -0,0 +1,256 @@
++#include "powerinsight_utils.h"
++
++#include <linux/cred.h>
++#include <linux/mm.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++#include <linux/sched/signal.h>
++
++#include "../powerinsight_ioctl.h"
++
++#define IOC_PROC_CMDLINE_GET POWERINSIGHT_UTILS_DIR_IOC(_IOC_WRITE, 1, struct proc_cmdline)
++#define IOC_RSS_GET POWERINSIGHT_UTILS_DIR_IOC(_IOC_READ, 2, unsigned long long)
++#define IOC_PIDS_GET POWERINSIGHT_UTILS_DIR_IOC(_IOC_READ|_IOC_WRITE, 3, struct uid_name_to_pid)
++
++static int powerinsight_get_proc_cmdline(void __user *argp);
++static int powerinsight_get_rss(void __user *argp);
++static int powerinsight_get_pids_by_uid_name(void __user *argp);
++
++long powerinsight_ioctl_utils(unsigned int cmd, void __user *argp)
++{
++    int rc = 0;
++
++    switch (cmd) {
++        case IOC_PROC_CMDLINE_GET:
++            rc = powerinsight_get_proc_cmdline(argp);
++            break;
++        case IOC_RSS_GET:
++            rc = powerinsight_get_rss(argp);
++            break;
++        case IOC_PIDS_GET:
++            rc = powerinsight_get_pids_by_uid_name(argp);
++            break;
++        default:
++            powerinsight_err("Invalid ioctl command: 0x%x", cmd);
++            rc = -ENOTTY;
++    }
++
++    return rc;
++}
++
++static int powerinsight_get_rss(void __user *argp)
++{
++	unsigned long rss = get_mm_rss(current->mm);
++	unsigned long long size = rss * PAGE_SIZE;
++
++	if (copy_to_user(argp, &size, sizeof(size))) {
++		powerinsight_err("Failed to copy_to_user %llu.", size);
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++/*
++ * powerinsight_get_task_cmdline - get task cmdline
++ * @struct task_struct *task: The task to get cmdline
++ * @char *cmdline: Buffer of cmdline
++ * @size_t size: The buffer size, must be equal or bigger than CMDLINE_LEN
++ */
++int powerinsight_get_cmdline(struct task_struct *task, char *cmdline, size_t size)
++{
++    int res = 0;
++    unsigned int len;
++    struct mm_struct *mm;
++    unsigned long arg_start, arg_end, env_start, env_end;
++
++    if (!task || !cmdline || size <= 0)
++        return -EINVAL;
++
++    mm = get_task_mm(task);
++    if (!mm)
++        goto out;
++
++    /* 如果参数未初始化则跳过 */
++    if (!mm->arg_end)
++        goto out_mm;
++
++    /* 锁定 mm->arg_lock 以安全读取参数边界 */
++    spin_lock(&mm->arg_lock);
++    arg_start = mm->arg_start;
++    arg_end = mm->arg_end;
++    env_start = mm->env_start;
++    env_end = mm->env_end;
++    spin_unlock(&mm->arg_lock);
++
++    /* 计算参数长度 */
++    len = arg_end - arg_start;
++    if (len > size)
++        len = size;
++
++    /* 从用户空间读取参数 */
++    res = access_process_vm(task, arg_start, cmdline, len, FOLL_FORCE);
++    if (res <= 0)
++        goto out_mm;
++
++    /* 处理未正确终止的字符串 */
++    if (cmdline[res-1] != '\0' && len < size) {
++        /* 尝试查找实际字符串长度 */
++        len = strnlen(cmdline, res);
++        if (len < res) {
++            res = len;
++        } else {
++            /* 检查环境变量作为备选 */
++            len = env_end - env_start;
++            if (len > size - res)
++                len = size - res;
++            
++            res += access_process_vm(task, env_start, 
++				cmdline + res, len, 
++                                    FOLL_FORCE);
++            res = strnlen(cmdline, res);
++        }
++    }
++
++out_mm:
++    mmput(mm);
++out:
++    return res;
++}
++
++static int __powerinsight_get_proc_cmdline(uid_t uid, pid_t pid, const char *comm, char *buffer, size_t size)
++{
++	int ret = 0;
++	struct task_struct *task = NULL;
++	bool cmp_comm = false, cmp_leader = false, cmp_cmdline = false;
++	char cmdline[CMDLINE_LEN] = {0};
++
++	if (comm == NULL || buffer == NULL || size < CMDLINE_LEN) {
++		powerinsight_err("Invalid parameter");
++		return -EINVAL;
++	}
++
++	rcu_read_lock();
++	task = find_task_by_vpid(pid);
++	if (task)
++		get_task_struct(task);
++	rcu_read_unlock();
++	if (!task)
++		return -EFAULT;
++
++	if (uid != from_kuid_munged(current_user_ns(), task_uid(task))) {
++		powerinsight_err("Mismatched uid");
++		ret = -EFAULT;
++		goto exit;
++	}
++	ret = powerinsight_get_cmdline(task, cmdline, CMDLINE_LEN);
++	if (ret == 0) {
++		// compare the command
++		if (strlen(comm) > 0) {
++			cmp_comm = strncmp(comm, task->comm, TASK_COMM_LEN - 1) == 0;
++			if (task->group_leader != NULL)
++				cmp_leader = strncmp(comm, task->group_leader->comm, TASK_COMM_LEN - 1) == 0;
++			cmp_cmdline = strstr(cmdline, comm) != NULL;
++			if (!cmp_comm && !cmp_leader && !cmp_cmdline) {
++				ret = -EFAULT;
++				goto exit;
++			}
++		}
++		strncpy(buffer, cmdline, size - 1);
++	}
++
++exit:
++	put_task_struct(task);
++
++	return ret;
++}
++
++int powerinsight_get_cmdline_by_uid_pid(uid_t uid, pid_t pid, char *buffer, size_t size)
++{
++	char comm[TASK_COMM_LEN] = {0};
++
++	return __powerinsight_get_proc_cmdline(uid, pid, comm, buffer, size);
++}
++
++static int powerinsight_get_proc_cmdline(void __user *argp)
++{
++	struct proc_cmdline proc_cmd;
++
++	if (copy_from_user(&proc_cmd, argp, sizeof(struct proc_cmdline)))
++		return -EFAULT;
++
++	proc_cmd.comm[TASK_COMM_LEN - 1] = '\0';
++	proc_cmd.cmdline[CMDLINE_LEN - 1] = '\0';
++	__powerinsight_get_proc_cmdline(proc_cmd.uid, proc_cmd.pid, proc_cmd.comm, proc_cmd.cmdline, CMDLINE_LEN);
++	if (copy_to_user(argp, &proc_cmd, sizeof(struct proc_cmdline)))
++		return -EFAULT;
++
++	return 0;
++}
++
++static int powerinsight_get_pids_by_uid_name(void __user *argp)
++{
++    uid_t uid;
++    int count = 0;
++    struct uid_name_to_pid data;
++    struct task_struct *process, *task;
++
++    if (copy_from_user(&data, argp, sizeof(struct uid_name_to_pid)))
++        return -EFAULT;
++
++    data.name[CMDLINE_LEN - 1] = '\0';
++    if (!strlen(data.name)) {
++        powerinsight_err("Invalid parameter");
++        return -EINVAL;
++    }
++
++    rcu_read_lock();
++    for_each_process_thread(process, task) {
++        if (count >= MAX_PID_NUM)
++            break;
++        uid = from_kuid_munged(current_user_ns(), task_uid(task));
++        if (uid == data.uid && strstr(data.name, task->comm)) {
++            data.pid[count] = task->pid;
++            count++;
++        }
++    }
++    rcu_read_unlock();
++
++    if (copy_to_user(argp, &data, sizeof(struct uid_name_to_pid)))
++        return -EFAULT;
++
++    return 0;
++}
++
++struct dev_transmit_t *powerinsight_alloc_transmit(size_t data_size)
++{
++	int total_size;
++	struct dev_transmit_t *transmit = NULL;
++
++	if (data_size > MAX_ALLOC_MEM_LENGTH) {
++		powerinsight_err("Invalid length %d", (int)data_size);
++		return NULL;
++	}
++	total_size = sizeof(struct dev_transmit_t) + data_size;
++	transmit = kzalloc(total_size, GFP_KERNEL);
++	if (transmit == NULL)
++		return NULL;
++	transmit->length = data_size;
++
++	return transmit;
++}
++
++size_t powerinsight_get_transmit_size(struct dev_transmit_t *transmit)
++{
++	if (transmit == NULL)
++		return 0;
++
++	return sizeof(struct dev_transmit_t) + transmit->length;
++}
++
++void powerinsight_free_transmit(void *transmit)
++{
++	kfree(transmit);
++	transmit = NULL;
++}
++
+diff --git a/drivers/powerinsight/common/utils/powerinsight_utils.h b/drivers/powerinsight/common/utils/powerinsight_utils.h
+new file mode 100644
+index 0000000..e450724
+--- /dev/null
++++ b/drivers/powerinsight/common/utils/powerinsight_utils.h
+@@ -0,0 +1,69 @@
++#ifndef POWERINSIGHT_UTILS_H
++#define POWERINSIGHT_UTILS_H
++
++#include <linux/sched.h>
++#include <linux/uaccess.h>
++
++#include <linux/printk.h>
++
++#define POWERINSIGHT_TAG				"POWERINSIGHT"
++#define powerinsight_debug(fmt, ...)	pr_debug("[" POWERINSIGHT_TAG "][D] %s: " fmt "\n", __func__, ##__VA_ARGS__)
++#define powerinsight_info(fmt, ...)	pr_info("[" POWERINSIGHT_TAG "][I] %s: " fmt "\n", __func__, ##__VA_ARGS__)
++#define powerinsight_err(fmt, ...)		pr_err("[" POWERINSIGHT_TAG "][E] %s: " fmt "\n", __func__, ##__VA_ARGS__)
++#define powerinsight_warn(fmt, ...)	pr_warn("[" POWERINSIGHT_TAG "][W] %s: " fmt "\n", __func__, ##__VA_ARGS__)
++
++// keep CMDLINE_LEN as 128 bytes
++#define CMDLINE_LEN				128
++#define MAX_PID_NUM				5
++#define MAX_ALLOC_MEM_LENGTH	0x100000
++
++struct dev_transmit_t {
++	int length;
++	char data[0];
++} __packed;
++
++struct proc_cmdline {
++	uid_t uid;
++	pid_t pid;
++	char comm[TASK_COMM_LEN];
++	char cmdline[CMDLINE_LEN];
++} __packed;
++
++struct uid_name_to_pid {
++	uid_t uid;
++	pid_t pid[MAX_PID_NUM];
++	char name[CMDLINE_LEN];
++} __packed;
++
++long powerinsight_ioctl_utils(unsigned int cmd, void __user *argp);
++int powerinsight_get_cmdline(struct task_struct *task, char *cmdline, size_t size);
++int powerinsight_get_cmdline_by_uid_pid(uid_t uid, pid_t pid, char *buffer, size_t size);
++struct dev_transmit_t *powerinsight_alloc_transmit(size_t data_size);
++size_t powerinsight_get_transmit_size(struct dev_transmit_t *transmit);
++void powerinsight_free_transmit(void *transmit);
++
++static inline int get_enable_value(void __user *argp, int *enable)
++{
++	uint8_t value;
++
++	if (copy_from_user(&value, argp, sizeof(uint8_t)))
++		return -EFAULT;
++
++	if (value != 1 && value != 0) {
++		powerinsight_err("Invalid enable value: %u", value);
++		return -EFAULT;
++	}
++	*enable = (value == 1);
++
++	return 0;
++}
++
++static inline int get_timestamp_value(void __user *argp, long long *timestamp)
++{
++	if (copy_from_user(timestamp, argp, sizeof(long long)))
++		return -EFAULT;
++
++	return 0;
++}
++
++#endif // POWERINSIGHT_UTILS_H
+diff --git a/drivers/powerinsight/gpu_freq_stats/Kconfig b/drivers/powerinsight/gpu_freq_stats/Kconfig
+new file mode 100644
+index 0000000..5773fbc
+--- /dev/null
++++ b/drivers/powerinsight/gpu_freq_stats/Kconfig
+@@ -0,0 +1,6 @@
++config POWERINSIGHT_GPU_FREQ_STATS
++	tristate "Power Insight GPU Freq"
++	default n
++	depends on POWERINSIGHT && POWERINSIGHT_GPU_OPP_STATS
++	help
++	  This driver provides PowerInsight feature
+diff --git a/drivers/powerinsight/gpu_freq_stats/Makefile b/drivers/powerinsight/gpu_freq_stats/Makefile
+new file mode 100644
+index 0000000..8660634
+--- /dev/null
++++ b/drivers/powerinsight/gpu_freq_stats/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0
++obj-y += gpu_freq_stats.o
++obj-y += powerinsight_gpu_freq.o
+diff --git a/drivers/powerinsight/gpu_freq_stats/gpu_freq_stats.c b/drivers/powerinsight/gpu_freq_stats/gpu_freq_stats.c
+new file mode 100644
+index 0000000..819be78
+--- /dev/null
++++ b/drivers/powerinsight/gpu_freq_stats/gpu_freq_stats.c
+@@ -0,0 +1,98 @@
++#include <linux/slab.h>
++#include "../common/powerinsight_plat.h"
++#include "../common/powerinsight_gpu.h"
++#include "../gpu_stats/gpu_stats.h"
++#include <linux/module.h>
++
++static atomic_t stats_enable = ATOMIC_INIT(0);
++static int freq_num = -1;
++static struct powerinsight_gpu_opp_stats *stat_data = NULL;
++
++extern int powerinsight_gpu_query_opp_cost(struct powerinsight_gpu_opp_stats *report, int opp_num);
++extern unsigned int powerinsight_gpu_get_opp_cnt(void);
++
++static int powerinsight_set_gpu_enable(int enable)
++{
++    atomic_set(&stats_enable, enable ? 1 : 0);
++
++    return 0;
++}
++
++static int powerinsight_get_gpu_info(struct powerinsight_gpu_freq_info *data, int num)
++{
++    int ret, i;
++
++    if (!atomic_read(&stats_enable))
++        return -EPERM;
++
++    if (!data) {
++        pr_err("powerinsight_get_gpu_info: NULL data pointer\n");
++        return -EINVAL;
++    }
++
++    if (num != freq_num) {
++        pr_err("powerinsight_get_gpu_info: Invalid num %d != stored freq_num %d\n", 
++               num, freq_num);
++        return -EINVAL;
++    }
++
++    if (!stat_data) {
++        stat_data = kzalloc(freq_num * sizeof(struct powerinsight_gpu_opp_stats), GFP_KERNEL);
++        if (!stat_data) {
++            pr_err("powerinsight_get_gpu_info: Failed to allocate %zu bytes for stat_data\n",
++                   freq_num * sizeof(struct powerinsight_gpu_opp_stats));
++            return -ENOMEM;
++        }
++    }
++
++    ret = powerinsight_gpu_query_opp_cost(stat_data, freq_num);
++
++    if (!ret) {
++        for (i = 0; i < freq_num; i++) {
++            data[i].freq = stat_data[i].freq;
++            data[i].run_time = stat_data[i].active;
++            data[i].idle_time = stat_data[i].idle;
++        }
++    } else {
++        pr_err("powerinsight_get_gpu_info: powerinsight_gpu_query_opp_cost failed with ret = %d\n", ret);
++    }
++
++    return ret;
++}
++
++static int powerinsight_get_gpu_freq_num(void)
++{
++    int num;
++    
++    num = (int)powerinsight_gpu_get_opp_cnt();
++
++    if (freq_num < 0)
++        freq_num = num;
++
++    return num;
++}
++
++static struct powerinsight_gpu_stats_ops gpu_ops = {
++    .enable = powerinsight_set_gpu_enable,
++    .get_stats = powerinsight_get_gpu_info,
++    .get_num = powerinsight_get_gpu_freq_num,
++};
++
++int powerinsight_gpu_freq_stats_init(void)
++{
++    powerinsight_register_module_ops(POWERINSIGHT_MODULE_GPU, &gpu_ops);
++
++    return 0;
++}
++
++void powerinsight_gpu_freq_stats_exit(void)
++{
++    powerinsight_unregister_module_ops(POWERINSIGHT_MODULE_GPU);
++    atomic_set(&stats_enable, 0);
++    freq_num = -1;
++
++    if (stat_data) {
++        kfree(stat_data);
++        stat_data = NULL;
++    }
++}
+diff --git a/drivers/powerinsight/gpu_freq_stats/powerinsight_gpu_freq.c b/drivers/powerinsight/gpu_freq_stats/powerinsight_gpu_freq.c
+new file mode 100644
+index 0000000..e62a08e
+--- /dev/null
++++ b/drivers/powerinsight/gpu_freq_stats/powerinsight_gpu_freq.c
+@@ -0,0 +1,21 @@
++#include <linux/module.h>
++
++#include "powerinsight_gpu_freq.h"
++
++static int __init gpu_freq_init(void)
++{
++	powerinsight_gpu_freq_stats_init();
++
++	return 0;
++}
++
++static void __exit gpu_freq_exit(void)
++{
++	powerinsight_gpu_freq_stats_exit();
++}
++
++late_initcall(gpu_freq_init);
++module_exit(gpu_freq_exit);
++
++MODULE_LICENSE("GPL");
++MODULE_AUTHOR("xuyouwei");
+diff --git a/drivers/powerinsight/gpu_freq_stats/powerinsight_gpu_freq.h b/drivers/powerinsight/gpu_freq_stats/powerinsight_gpu_freq.h
+new file mode 100644
+index 0000000..1dde1fc
+--- /dev/null
++++ b/drivers/powerinsight/gpu_freq_stats/powerinsight_gpu_freq.h
+@@ -0,0 +1,8 @@
++#ifndef POWERINSIGHT_GPU_FREQ_H
++#define POWERINSIGHT_GPU_FREQ_H
++
++
++int powerinsight_gpu_freq_stats_init(void);
++void powerinsight_gpu_freq_stats_exit(void);
++
++#endif // POWERINSIGHT_GPU_FREQ_H
+diff --git a/drivers/powerinsight/gpu_stats/Kconfig b/drivers/powerinsight/gpu_stats/Kconfig
+new file mode 100644
+index 0000000..d9f35b8
+--- /dev/null
++++ b/drivers/powerinsight/gpu_stats/Kconfig
+@@ -0,0 +1,7 @@
++config POWERINSIGHT_GPU_OPP
++	tristate "xiaomi gpu opp stats"
++	default n
++
++config POWERINSIGHT_GPU_OPP_STATS
++	bool "xiaomi gpu opp stats config"
++	default n
+diff --git a/drivers/powerinsight/gpu_stats/Makefile b/drivers/powerinsight/gpu_stats/Makefile
+new file mode 100644
+index 0000000..ab145e8
+--- /dev/null
++++ b/drivers/powerinsight/gpu_stats/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0
++obj-y += gpu_stats.o
+diff --git a/drivers/powerinsight/gpu_stats/gpu_stats.c b/drivers/powerinsight/gpu_stats/gpu_stats.c
+new file mode 100644
+index 0000000..9e7119a
+--- /dev/null
++++ b/drivers/powerinsight/gpu_stats/gpu_stats.c
+@@ -0,0 +1,72 @@
++#include <linux/slab.h>
++#include <linux/printk.h>
++#include "gpu_stats.h"
++
++static struct powerinsight_gpu_opp_stats *freq_stats;
++static unsigned int opp_size;
++
++int powerinsight_gpu_query_opp_cost(struct powerinsight_gpu_opp_stats *report, int opp_num)
++{
++	if (report == NULL)
++		return -EINVAL;
++	if (freq_stats == NULL)
++		return -EINVAL;
++	if (opp_size == opp_num) {
++		memcpy(report, freq_stats, opp_num * sizeof(struct powerinsight_gpu_opp_stats));
++		return 0;
++	}
++
++	return -EINVAL;
++}
++EXPORT_SYMBOL_GPL(powerinsight_gpu_query_opp_cost);
++
++unsigned int powerinsight_gpu_get_opp_cnt(void)
++{
++	return opp_size;
++}
++EXPORT_SYMBOL_GPL(powerinsight_gpu_get_opp_cnt);
++
++void powerinsight_gpu_update_opp_cost(unsigned long total_time,
++	unsigned long busy_time, unsigned int idx)
++{
++	if (freq_stats && idx < opp_size) {
++		freq_stats[idx].active += busy_time;
++		freq_stats[idx].idle += total_time - busy_time;
++	}
++
++	return;
++}
++EXPORT_SYMBOL_GPL(powerinsight_gpu_update_opp_cost);
++
++int powerinsight_gpu_init_opp_cost(u32 *freq_table, int max_state)
++{
++    int i;
++
++    if (!freq_table || max_state <= 0) {
++        pr_err("Invalid frequency table or state count\n");
++        return -EINVAL;
++    }
++
++    opp_size = max_state;
++    freq_stats = kzalloc(sizeof(*freq_stats) * opp_size, GFP_KERNEL);
++    if (!freq_stats)
++        return -ENOMEM;
++
++    for (i = 0; i < opp_size; i++)
++        freq_stats[i].freq = freq_table[i];
++
++    return 0;
++}
++EXPORT_SYMBOL_GPL(powerinsight_gpu_init_opp_cost);
++
++void powerinsight_gpu_close_opp_cost(void)
++{
++	opp_size = 0;
++	if (freq_stats) {
++		kfree(freq_stats);
++		freq_stats = NULL;
++	}
++}
++EXPORT_SYMBOL_GPL(powerinsight_gpu_close_opp_cost);
++
++MODULE_LICENSE("GPL");
+diff --git a/drivers/powerinsight/gpu_stats/gpu_stats.h b/drivers/powerinsight/gpu_stats/gpu_stats.h
+new file mode 100644
+index 0000000..e8d17b6
+--- /dev/null
++++ b/drivers/powerinsight/gpu_stats/gpu_stats.h
+@@ -0,0 +1,11 @@
++#ifndef POWERINSIGHT_GPU_OPP_STATS_H
++#define POWERINSIGHT_GPU_OPP_STATS_H
++
++#include <linux/devfreq.h>
++struct powerinsight_gpu_opp_stats {
++	unsigned long long freq;
++	unsigned long long active;
++	unsigned long long idle;
++};
++
++#endif /* POWERINSIGHT_GPU_OPP_STATS_H */

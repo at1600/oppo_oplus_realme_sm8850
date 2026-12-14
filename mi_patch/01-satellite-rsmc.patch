@@ -1,0 +1,4781 @@
+diff --git a/drivers/rsmc/Kconfig b/drivers/rsmc/Kconfig
+new file mode 100644
+index 0000000..f507372
+--- /dev/null
++++ b/drivers/rsmc/Kconfig
+@@ -0,0 +1,5 @@
++config CETC_RSMC
++    tristate "BDs SMS device"
++    default m
++    help
++        BeiDou short packet kernel driver, used to adapt to the short packet chip.
+diff --git a/drivers/rsmc/Makefile b/drivers/rsmc/Makefile
+new file mode 100644
+index 0000000..ffbe93f
+--- /dev/null
++++ b/drivers/rsmc/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0
++obj-y += x801/
++obj-y += rsmc_chiptype_select.o
+diff --git a/drivers/rsmc/module_type.h b/drivers/rsmc/module_type.h
+new file mode 100644
+index 0000000..4bb09f0
+--- /dev/null
++++ b/drivers/rsmc/module_type.h
+@@ -0,0 +1,13 @@
++#ifndef _MUDULE_TYPE_H_
++#define _MUDULE_TYPE_H_
++
++enum module_type {
++	MODULE_TYPE_KNL = 0,
++	MODULE_TYPE_CTRL,
++	MODULE_TYPE_STACK,
++	MODULE_TYPE_FAST_CTRL,
++	MODULE_TYPE_MAX
++};
++
++#endif
++
+diff --git a/drivers/rsmc/rsmc_chiptype_select.c b/drivers/rsmc/rsmc_chiptype_select.c
+new file mode 100644
+index 0000000..7fd0720
+--- /dev/null
++++ b/drivers/rsmc/rsmc_chiptype_select.c
+@@ -0,0 +1,99 @@
++//#include <securec.h>
++
++#include <linux/errno.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/kthread.h>
++#include <linux/list.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/netlink.h>
++#include <linux/of.h>
++#include <linux/printk.h>
++#include <linux/semaphore.h>
++#include <linux/skbuff.h>
++#include <linux/time.h>
++#include <linux/timer.h>
++#include <net/sock.h>
++#include <net/netlink.h>
++#include <uapi/linux/netlink.h>
++
++#include "x801/rsmc_start_x801.h"
++
++#ifdef CETCLOG_TAG
++#undef CETCLOG_TAG
++#endif
++#define CETCLOG_TAG RSMC_CHIPTYPE_SELECT
++
++MODULE_LICENSE("GPL");
++
++#ifdef NETLINK_RSMC
++#undef NETLINK_RSMC
++#endif
++
++#define DTS_NODE_CETC_RSMC "xiaomi_rsmc"
++#define DTS_PROP_RSMC_ENABLE_X801 "rsmc_enable_x801"
++
++bool rsmc_enable_detect(void)
++{
++	int ret;
++	struct device_node *node = of_find_compatible_node(NULL, NULL, DTS_NODE_CETC_RSMC);
++	if (node == NULL) {
++		printk(KERN_ERR"%s: no cetc_rsmc", __func__);
++		return false;
++	}
++	if (of_property_read_bool(node, DTS_PROP_RSMC_ENABLE_X801)) {
++		printk(KERN_INFO"%s: rsmc_enable_x801", __func__);
++		ret = rsmc_start_x801();
++		if (ret == 0) {
++			printk(KERN_INFO"%s: rsmc_enable_x801 success", __func__);
++			return true;
++		} else {
++			return false;
++		}
++	}
++
++	printk(KERN_INFO"%s: rsmc_disable", __func__);
++	return false;
++}
++
++int rsmc_init_thread(void *data)
++{
++	printk(KERN_INFO"%s: enter", __func__);
++
++	if (!rsmc_enable_detect()) {
++		printk(KERN_INFO"%s: not support rsmc", __func__);
++		return -EINVAL;
++	}
++	return 0;
++}
++
++int __init rsmc_init(void)
++{
++	struct task_struct *task = kthread_run(rsmc_init_thread, NULL, "rsmc_init_thread");
++	if (IS_ERR(task)) {
++		printk(KERN_ERR"%s: failed to create thread", __func__);
++		task = NULL;
++		return -EINVAL;
++	}
++	return 0;
++}
++
++void __exit rsmc_exit(void)
++{
++	struct device_node *node = of_find_compatible_node(NULL, NULL, DTS_NODE_CETC_RSMC);
++	printk(KERN_INFO"%s: enter", __func__);
++	if (node == NULL) {
++		printk(KERN_INFO"%s: not support rsmc", __func__);
++		return;
++	}
++	if (of_property_read_bool(node, DTS_PROP_RSMC_ENABLE_X801)) {
++		printk(KERN_INFO"%s: x801 exit", __func__);
++		rsmc_stop_x801();
++		return;
++	}
++}
++
++late_initcall(rsmc_init);
++module_exit(rsmc_exit);
++
+diff --git a/drivers/rsmc/x801/Makefile b/drivers/rsmc/x801/Makefile
+new file mode 100644
+index 0000000..e3ca9d8
+--- /dev/null
++++ b/drivers/rsmc/x801/Makefile
+@@ -0,0 +1,6 @@
++# SPDX-License-Identifier: GPL-2.0
++obj-y += rsmc_device_x801.o
++obj-y += rsmc_msg_loop_x801.o
++obj-y += rsmc_spi_x801.o
++obj-y += rsmc_start_x801.o
++obj-y += rsmc_stdlib_s.o
+diff --git a/drivers/rsmc/x801/rsmc_device_x801.c b/drivers/rsmc/x801/rsmc_device_x801.c
+new file mode 100644
+index 0000000..12cac93
+--- /dev/null
++++ b/drivers/rsmc/x801/rsmc_device_x801.c
+@@ -0,0 +1,1919 @@
++#include "rsmc_device_x801.h"
++
++//#include <securec.h>
++#include "rsmc_stdlib_s.h"
++//#include <cetc_platform/log/cetc_log.h>
++#include <linux/delay.h>
++#include <linux/gpio.h>
++#include <linux/kthread.h>
++#include <linux/list.h>
++#include <linux/spi/spi.h>
++#include <linux/spinlock.h>
++#include <linux/time.h>
++#include <linux/timer.h>
++#include <linux/semaphore.h>
++#include <linux/slab.h>
++#include <linux/compiler.h>
++#include <linux/kernel.h>
++#include <linux/kallsyms.h>
++#include <asm/string.h>
++#include <linux/thread_info.h>
++#include <asm/byteorder.h>
++#include <linux/byteorder/generic.h>
++#include <linux/bitops.h>
++#include <linux/fs.h>
++#include <asm/delay.h>
++//#include <asm/memory.h>
++#include <linux/kobject.h> 
++#include <linux/device.h>
++#include <linux/sysfs.h>
++#include <linux/etherdevice.h> 
++#include <linux/version.h>
++#include <linux/math64.h>
++#include <linux/ktime.h>
++#include <linux/module.h>
++#include <linux/miscdevice.h>
++#include <linux/notifier.h>
++#include <linux/fb.h>
++#include <linux/interrupt.h>
++#include <linux/platform_device.h>
++#include <linux/uaccess.h>
++#include <linux/of_gpio.h>
++#include <linux/of.h>
++#include <linux/regulator/machine.h>
++#include <linux/regulator/consumer.h>
++#include <linux/vmalloc.h> 
++//#include <chipset_common/hwpower/hardware_ic/buck_boost.h>
++#include "../module_type.h"
++#include "rsmc_spi_x801.h"
++
++#ifdef CETCLOG_TAG
++#undef CETCLOG_TAG
++#endif
++#define CETCLOG_TAG RSMC_DEVICE
++
++#define CONFIG_PLL_TIMES 5
++#define BOOT_HANDSHAKE_RETRY_TIMES 5
++#define BOOT_HANDSHAKE_RETRY_DELAY_TIME 10
++#define BOOT_RETRY_TIMES 5
++#define DEVICE_REG_TRY_MAX_COUNT 100
++#define DEVICE_REG_SLEEP_INTERVAL 1000
++#define FW_REQ_BYTE 0x55
++#define FW_CNF_BYTE 0xaa
++#define FW_BLOCK_HEAD_LEN 2
++#define FW_BLOCK_SIZE 254
++#define FW_TRANS_BLOCK_SIZE 256
++#define FW_SPI_BUFFER_SIZE 128
++#define SPI_REV_START_WRITE_NUM 2
++#define SPI_MAX_FRAME_LEN 128
++#define FW_SPI_HEAD_DATA 0x5e
++#define FW_SPI_HEAD_IDX 0
++#define FW_SPI_LEN_IDX 1
++#define FW_SPI_ID_IDX 2
++#define FW_SPI_DATA_IDX 3
++#define FW_SPI_UDELAY 50
++#define WAIT_STA_RETRY_TIMES 2
++#define WAIT_STA_TIMEOUT (500 * HZ / 1000)
++
++#define STA_NONE 0
++#define STA_SUCC 1
++#define STA_FAIL 2
++
++static void rsmc_spi_recv(void);
++static void rsmc_disable(bool send_ack);
++
++struct rsmc_device_ctx {
++	notify_event *notifier;
++	bool is_chip_on;
++	struct mutex access_mutex;
++	struct task_struct *firmware_download_task;
++	u32 ant_status;
++	u32 dtx_status;
++	struct timer_list wait_sta_timer;
++	bool recv_sta;
++	u32 wait_sta_retry_times;
++	u32 cause; // RSMC_ENABLE_CAUSE
++};
++static struct rsmc_device_ctx g_device_ctx;
++
++struct rsmc_spi_ctx {
++	struct task_struct *task;
++	struct semaphore sema;
++	volatile u32 spi_status;
++	struct timer_list spi_recv_timer;
++	volatile bool spi_recv_timer_running;
++	bool rsmc_spi_exit;
++	atomic_t spi_irq;
++};
++static struct rsmc_spi_ctx g_rsmc_spi_ctx = {0};
++
++struct rsmc_fw_ctx {
++	u8 *fw_buffer;
++	u32 write_cnt;
++	u32 file_len;
++	u32 every_block_len;
++};
++static struct rsmc_fw_ctx g_rsmc_fw_ctx = {0};
++
++struct sta_info {
++	char soc_ver[SPI_MAX_FRAME_LEN];
++	char fw_ver[SPI_MAX_FRAME_LEN];
++	u32 cpu_freq;
++	u32 aux_adc;
++	u32 rfspi_check;
++	u32 bbreg_check;
++	u32 agc;
++	u32 power;
++	u32 polar_check;
++};
++
++long long current_Num = 0;
++unsigned char current_ServerID = 0;
++int is_sending  = 0;
++int is_sent_last = 0;
++
++u32 get_spi_status(void)
++{
++	return g_rsmc_spi_ctx.spi_status;
++}
++
++void set_spi_status(u32 spi_status)
++{
++	g_rsmc_spi_ctx.spi_status = spi_status;
++}
++
++bool get_chip_on_status(void)
++{
++	return g_device_ctx.is_chip_on;
++}
++
++void send_msg_to_ctrl_x801(struct msg_head *msg)
++{
++	if (msg == NULL)
++		return;
++	if (g_device_ctx.notifier == NULL)
++		return;
++	g_device_ctx.notifier(msg);
++}
++
++static int rsmc_tcxo_power_ctrl(struct smc_core_data *cd, bool status)
++{
++	//struct rsmc_power_supply *power = NULL;
++	//int rc = 0;
++	//int gpio_status = status ? GPIO_HIGH : GPIO_LOW;
++  
++        return 0;
++
++	/*power = &cd->rsmc_powers;
++	if (power->type == RSMC_POWER_UNUSED) {
++		printk(KERN_ERR"%s: regulator %s not gotten yet\n", __func__, "tcxo-vcc");
++		return -ENODEV;
++	}
++
++	printk(KERN_INFO"%s:power %s %d\n", __func__, "tcxo-vcc status: ", status ? 1 : 0);
++
++	if (!power->use_count) {
++		printk(KERN_ERR"%s: power use_count is invalid\n", __func__);
++		return -ENODEV;
++	}
++	switch (power->type) {
++	case RSMC_POWER_LDO:
++		if (IS_ERR_OR_NULL(power->regulator)) {
++			printk(KERN_ERR"%s:fail to get %s\n", __func__, "tcxo-vcc");
++			return -ENODEV;
++		}
++		rc = status ? regulator_enable(power->regulator) :
++			regulator_disable(power->regulator);
++		printk(KERN_INFO"%s: tcxo-power-vcc enable result: %d\n", __func__, rc);
++		break;
++	case RSMC_POWER_GPIO:
++		if (gpio_is_valid(power->gpio))
++			gpio_set_value(power->gpio, gpio_status);
++		break;
++	default:
++		printk(KERN_ERR"%s: invalid power type %d\n", __func__, power->type);
++		break;
++	}
++	return rc;*/
++}
++
++static bool config_enable_spi(void)
++{
++	int rc;
++	u32 value, val, retry_times;
++
++	retry_times = CONFIG_PLL_TIMES;
++	while (retry_times > 0) {
++		rc = rsmc_spi_reg_write(REG_00, REG00_VALUE);
++		printk(KERN_INFO"%s: reg00 config 0x527091", __func__);
++		mdelay(1);
++		rc = rsmc_spi_reg_read(REG_00, &value);
++		val = value >> 1;
++		printk(KERN_INFO"%s: reg00 check 0x%x,0x%x", __func__, value, val);
++		if ((value == REG00_VALUE) || (val == REG00_VALUE))
++			break;
++		retry_times--;
++	}
++	if (retry_times == 0)
++		return false;
++	return true;
++}
++
++static bool config_enable_pll_reset(void)
++{
++	int rc;
++	u32 value, val, retry_times;
++
++	retry_times = CONFIG_PLL_TIMES;
++	while (retry_times > 0) {
++		rc = rsmc_spi_reg_write(REG_01, 1);
++		printk(KERN_INFO"%s: reg01 config 0x1", __func__);
++		mdelay(1);
++		rc = rsmc_spi_reg_read(REG_01, &value);
++		val = value >> 1;
++		printk(KERN_INFO"%s: reg01 check 0x%x,0x%x", __func__, value, val);
++		if ((value == 1) || (val == 1))
++			break;
++		retry_times--;
++	}
++	if (retry_times == 0)
++		return false;
++	return true;
++}
++
++static bool config_pll(void)
++{
++	int rc;
++	u32 value, val, retry_times;
++
++	retry_times = CONFIG_PLL_TIMES;
++	while (retry_times > 0) {
++		rc = rsmc_spi_reg_write(REG_03, REG03_VALUE);
++		printk(KERN_INFO"%s: reg03 config 0x465", __func__);
++		mdelay(1);
++		rc = rsmc_spi_reg_read(REG_03, &value);
++		val = value >> 1;
++		printk(KERN_INFO"%s: reg03 check 0x%x,0x%x", __func__, value, val);
++		if ((value == REG03_VALUE) || (val == REG03_VALUE))
++			break;
++		retry_times--;
++	}
++	if (retry_times == 0)
++		return false;
++	return true;
++}
++
++static bool config_clock(void)
++{
++	int rc;
++	u32 value, val, retry_times;
++
++	retry_times = CONFIG_PLL_TIMES;
++	while (retry_times > 0) {
++		rc = rsmc_spi_reg_write(REG_04, REG04_VALUE);
++		printk(KERN_INFO"%s: reg04 config 0x476", __func__);
++		mdelay(1);
++		rc = rsmc_spi_reg_read(REG_04, &value);
++		val = value >> 1;
++		printk(KERN_INFO"%s: reg04 check 0x%x,0x%x", __func__, value, val);
++		if ((value == REG04_VALUE) || (val == REG04_VALUE))
++			break;
++		retry_times--;
++	}
++	if (retry_times == 0)
++		return false;
++	return true;
++}
++
++static bool config_disable_pll_reset(void)
++{
++	int rc;
++	u32 value, val, retry_times;
++
++	retry_times = CONFIG_PLL_TIMES;
++	while (retry_times > 0) {
++		rc = rsmc_spi_reg_write(REG_01, 0);
++		printk(KERN_INFO"%s: reg01 config 0x0", __func__);
++		mdelay(1);
++		rc = rsmc_spi_reg_read(REG_01, &value);
++		val = value >> 1;
++		printk(KERN_INFO"%s: reg01 check 0x%x,0x%x", __func__, value, val);
++		if ((value == 0) || (val == 0))
++			break;
++		retry_times--;
++	}
++	if (retry_times == 0)
++		return false;
++	return true;
++}
++
++static bool config_26m_pll(void)
++{
++	int rc;
++	u32 value, val, retry_times;
++	u32 i;
++	for (i = REG_00; i <= REG_06; i++) {
++		rsmc_spi_reg_read(i, &value);
++		val = value >> 1;
++		printk(KERN_INFO"%s: addr:%d,value:0x%x,0x%x", __func__, i, value, val);
++	}
++  
++	// enable spi config
++	if (!config_enable_spi())
++		return false;
++	// enable pll reset
++	if (!config_enable_pll_reset())
++		return false;
++  
++	// config pll
++	if (!config_pll())
++		return false;
++  
++	// config clock
++	if (!config_clock())
++		return false;
++  
++  
++	// disable pll reset
++	if (!config_disable_pll_reset())
++		return false;
++
++	mdelay(1);
++	// status
++	retry_times = CONFIG_PLL_TIMES;
++	while (retry_times > 0) {
++		struct reg02_status_stru *sts = (struct reg02_status_stru *)&value;
++		struct reg02_status_stru *sts2 = (struct reg02_status_stru *)&val;
++		rc = rsmc_spi_reg_read(REG_02, &value);
++		val = value >> 1;
++		printk(KERN_INFO"%s: reg02 value:0x%x,pll:%d,val:0x%x,pll:%d", __func__, value, sts->pll, val, sts2->pll);
++		if ((sts->pll == 1) || (sts2->pll == 1))
++			break;
++		retry_times--;
++		mdelay(1);
++	}
++	if (retry_times == 0)
++		return false;
++	return true;
++}
++
++static int smc_setup_pa_soc_pwr_gpio(struct smc_core_data *cd)
++{
++	int rc;
++
++	if (cd == NULL)
++		return -EINVAL;
++	if (gpio_is_valid(cd->gpios.pa_pwr_gpio)) {
++		rc = gpio_request(cd->gpios.pa_pwr_gpio, "rsmc_pa_pwr");
++		if (rc) {
++			printk(KERN_ERR"%s: pa_pwr_gpio %d request failed %d\n",
++				__func__, cd->gpios.pa_pwr_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_get_value(cd->gpios.pa_pwr_gpio);
++		printk(KERN_INFO"%s: pa_soc_pwr_gpio %d value %d",
++			__func__, cd->gpios.pa_pwr_gpio, rc);
++
++		rc = gpio_direction_output(cd->gpios.pa_pwr_gpio, GPIO_LOW);
++		if (rc) {
++			printk(KERN_ERR"%s: pa_soc_pwr_gpio %d output high err %d",
++				__func__, cd->gpios.pa_pwr_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_get_value(cd->gpios.pa_pwr_gpio);
++		printk(KERN_INFO"%s: pa_soc_pwr_gpio %d value %d",
++			__func__, cd->gpios.pa_pwr_gpio, rc);
++	}
++	if (gpio_is_valid(cd->gpios.pa_enable_gpio)) {
++		rc = gpio_request(cd->gpios.pa_enable_gpio, "rsmc_pa_pwr_enable");
++		if (rc) {
++			printk(KERN_ERR"%s: pa_enable_gpio %d request failed %d\n",
++				__func__, cd->gpios.pa_enable_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_get_value(cd->gpios.pa_enable_gpio);
++		printk(KERN_INFO"%s: pa_enable_gpio %d value %d",
++			__func__, cd->gpios.pa_enable_gpio, rc);
++
++		rc = gpio_direction_output(cd->gpios.pa_enable_gpio, GPIO_HIGH);
++		if (rc) {
++			printk(KERN_ERR"%s: pa_enable_gpio %d output high err %d",
++				__func__, cd->gpios.pa_enable_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_get_value(cd->gpios.pa_enable_gpio);
++		printk(KERN_INFO"%s: pa_enable_gpio %d value %d",
++			__func__, cd->gpios.pa_enable_gpio, rc);
++	}
++	return 0;
++}
++
++static int smc_setup_vc_ant_gpio(struct smc_core_data *cd)
++{
++	int rc;
++
++	if (cd == NULL)
++		return -EINVAL;
++	if (gpio_is_valid(cd->gpios.vc1_ant_gpio)) {
++		rc = gpio_request(cd->gpios.vc1_ant_gpio, "rsmc_vc1_ant");
++		if (rc) {
++			printk(KERN_ERR"%s: vc1 %d reqfail %d", __func__, cd->gpios.vc1_ant_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_direction_output(cd->gpios.vc1_ant_gpio, cd->gpios.vc1_default_value);
++		if (rc) {
++			printk(KERN_ERR"%s: vc1 %d output %d", __func__, cd->gpios.vc1_ant_gpio, rc);
++			return rc;
++		}
++
++          	gpio_set_value(cd->gpios.vc1_ant_gpio, GPIO_HIGH);
++		rc = gpio_get_value(cd->gpios.vc1_ant_gpio);
++		printk(KERN_INFO"%s: vc1_ant_gpio %d value %d", __func__, cd->gpios.vc1_ant_gpio, rc);
++	}
++	if (gpio_is_valid(cd->gpios.vc2_ant_gpio)) {
++		rc = gpio_request(cd->gpios.vc2_ant_gpio, "rsmc_vc2_ant");
++		if (rc) {
++			printk(KERN_ERR"%s: vc2 %d reqfail %d", __func__, cd->gpios.vc2_ant_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_direction_output(cd->gpios.vc2_ant_gpio, cd->gpios.vc2_default_value);
++		if (rc) {
++			printk(KERN_ERR"%s: vc2 %d output %d", __func__, cd->gpios.vc2_ant_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_get_value(cd->gpios.vc2_ant_gpio);
++		printk(KERN_INFO"%s: vc2_ant_gpio %d value %d", __func__, cd->gpios.vc2_ant_gpio, rc);
++	}
++	if (gpio_is_valid(cd->gpios.vc3_ant_gpio)) {
++		rc = gpio_request(cd->gpios.vc3_ant_gpio, "rsmc_vc3_ant");
++		if (rc) {
++			printk(KERN_ERR"%s: vc3 %d reqfail %d", __func__, cd->gpios.vc3_ant_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_direction_output(cd->gpios.vc3_ant_gpio, cd->gpios.vc3_default_value);
++		if (rc) {
++			printk(KERN_ERR"%s: vc3 %d output %d", __func__, cd->gpios.vc3_ant_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_get_value(cd->gpios.vc3_ant_gpio);
++		printk(KERN_INFO"%s: vc3_ant_gpio %d value %d", __func__, cd->gpios.vc3_ant_gpio, rc);
++	}
++	return 0;
++}
++
++static int smc_setup_sel_gpio(struct smc_core_data *cd)
++{
++	int rc;
++
++	if (cd == NULL)
++		return -EINVAL;
++	if (gpio_is_valid(cd->gpios.tt_bd_sel_gpio)) {
++		rc = gpio_request(cd->gpios.tt_bd_sel_gpio, "tt_bd_sel_gpio");
++		if (rc) {
++			printk(KERN_ERR"%s: tt_bd_sel_gpio %d request failed %d\n",
++				__func__, cd->gpios.tt_bd_sel_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_get_value(cd->gpios.tt_bd_sel_gpio);
++		printk(KERN_INFO"%s: tt_bd_sel_gpio %d value %d",
++			__func__, cd->gpios.tt_bd_sel_gpio, rc);
++
++		rc = gpio_direction_output(cd->gpios.tt_bd_sel_gpio, GPIO_HIGH);
++		if (rc) {
++			printk(KERN_ERR"%s: tt_bd_sel_gpio %d output high err %d",
++				__func__, cd->gpios.tt_bd_sel_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_get_value(cd->gpios.vdet_sel_gpio);
++		printk(KERN_INFO"%s: vdet_sel_gpio %d value %d",
++			__func__, cd->gpios.vdet_sel_gpio, rc);
++	}
++	if (gpio_is_valid(cd->gpios.vdet_sel_gpio)) {
++		rc = gpio_request(cd->gpios.vdet_sel_gpio, "vdet_sel_gpio");
++		if (rc) {
++			printk(KERN_ERR"%s: vdet_sel_gpio %d request failed %d\n",
++				__func__, cd->gpios.vdet_sel_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_get_value(cd->gpios.vdet_sel_gpio);
++		printk(KERN_INFO"%s: vdet_sel_gpio %d value %d",
++			__func__, cd->gpios.vdet_sel_gpio, rc);
++
++		rc = gpio_direction_output(cd->gpios.vdet_sel_gpio, GPIO_HIGH);
++		if (rc) {
++			printk(KERN_ERR"%s: vdet_sel_gpio %d output high err %d",
++				__func__, cd->gpios.vdet_sel_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_get_value(cd->gpios.vdet_sel_gpio);
++		printk(KERN_INFO"%s: vdet_sel_gpio %d value %d",
++			__func__, cd->gpios.vdet_sel_gpio, rc);
++	}
++	return 0;
++}
++
++static int chip_enable(struct smc_core_data *cd)
++{
++	int ret;
++  
++	ret = rsmc_tcxo_power_ctrl(cd, true);
++	if (ret)
++		return ret;
++  
++	rsmc_spi_cs_set(GPIO_HIGH);
++	smc_setup_pa_soc_pwr_gpio(cd);
++	smc_setup_vc_ant_gpio(cd);
++	smc_setup_sel_gpio(cd);
++  
++	if (cd->rsmc_powers.tcxo_pwr_after_delay_ms > 0)
++		mdelay(cd->rsmc_powers.tcxo_pwr_after_delay_ms);
++	if (gpio_is_valid(cd->gpios.soc_pwr_gpio))
++		gpio_set_value(cd->gpios.soc_pwr_gpio, GPIO_HIGH);
++	if (gpio_is_valid(cd->gpios.rd_ls_gpio)){
++          	mdelay(100);
++		gpio_set_value(cd->gpios.rd_ls_gpio, GPIO_HIGH);
++        }
++  	if (gpio_is_valid(cd->gpios.soc_en_gpio))
++		gpio_set_value(cd->gpios.soc_en_gpio, GPIO_HIGH);
++	mdelay(ENABLE_SIGNAL_DELAY_MS);
++	if (gpio_is_valid(cd->gpios.pa_pwr_gpio)) {
++		gpio_set_value(cd->gpios.pa_pwr_gpio, GPIO_HIGH);
++        }
++  	else {
++		if(!regulator_is_enabled(cd->pa_power)) {
++			regulator_set_voltage(cd->pa_power , 4500000, 4500000);
++			ret = regulator_enable(cd->pa_power);
++			printk(KERN_INFO"rsmc enable rsmc-pa-dcdc ret %d.\n", ret);
++		} else {
++			printk(KERN_INFO"%s: rsmc-pa-dcdc already enabled\r\n", __func__);
++		}
++	}
++	rsmc_spi_set_min_speed();
++	config_26m_pll();
++	rsmc_spi_set_max_speed();
++	if (gpio_is_valid(cd->gpios.mcu_reset_gpio))
++		gpio_set_value(cd->gpios.mcu_reset_gpio, GPIO_HIGH);
++	mdelay(MCU_RST_SIGNAL_DELAY_MS);
++	return 0;
++}
++
++static int chip_disable(struct smc_core_data *cd)
++{
++	int ret;
++
++	if (cd == NULL)
++		return -EINVAL;
++	rsmc_spi_cs_set(GPIO_LOW);
++	if (gpio_is_valid(cd->gpios.pa_pwr_gpio)) {
++		gpio_set_value(cd->gpios.pa_pwr_gpio, GPIO_LOW);
++	} 
++	else {
++		if(regulator_is_enabled(cd->pa_power)) {
++			ret = regulator_disable(cd->pa_power);
++			regulator_set_voltage(cd->pa_power , 0, 4600000);
++			printk(KERN_INFO"rsmc disable rsmc-pa-dcdc ret %d.\n", ret);
++		} else {
++			printk(KERN_INFO"%s: rsmc-pa-dcdc already disabled\r\n", __func__);
++		}
++	}
++	if (gpio_is_valid(cd->gpios.mcu_reset_gpio))
++		gpio_set_value(cd->gpios.mcu_reset_gpio, GPIO_LOW);
++	mdelay(ENABLE_SIGNAL_DELAY_MS);
++	if (gpio_is_valid(cd->gpios.soc_en_gpio))
++		gpio_set_value(cd->gpios.soc_en_gpio, GPIO_LOW);
++	mdelay(ENABLE_SIGNAL_DELAY_MS);
++	if (gpio_is_valid(cd->gpios.soc_pwr_gpio))
++		gpio_set_value(cd->gpios.soc_pwr_gpio, GPIO_LOW);
++	ret = rsmc_tcxo_power_ctrl(cd, false);
++	if (gpio_is_valid(cd->gpios.vc1_ant_gpio)){
++		gpio_free(cd->gpios.vc1_ant_gpio);
++          	//cd->gpios.vc1_ant_gpio = 0;
++        }
++	if (gpio_is_valid(cd->gpios.vc2_ant_gpio))
++		gpio_free(cd->gpios.vc2_ant_gpio);
++	if (gpio_is_valid(cd->gpios.tt_bd_sel_gpio))
++		gpio_free(cd->gpios.tt_bd_sel_gpio);
++	if (gpio_is_valid(cd->gpios.pa_pwr_gpio))
++		gpio_free(cd->gpios.pa_pwr_gpio);
++	if (gpio_is_valid(cd->gpios.vdet_sel_gpio))
++		gpio_free(cd->gpios.vdet_sel_gpio);
++	if (gpio_is_valid(cd->gpios.pa_enable_gpio))
++		gpio_free(cd->gpios.pa_enable_gpio);
++	return ret;
++}
++
++static int chip_power_hw(bool status, struct smc_core_data *cd)
++{
++	int ret;
++	if (status) {
++		ret = chip_enable(cd);
++	} else {
++		ret = chip_disable(cd);
++	}
++	return ret;
++}
++
++static void chip_power_on(bool status)
++{
++	struct smc_core_data *cd = smc_get_core_data_x801();
++	int value, ret;
++
++	if (cd == NULL)
++		return;
++	printk(KERN_INFO"%s: status %d", __func__, (int)status);
++	ret = chip_power_hw(status, cd);
++	if (ret) {
++		printk(KERN_ERR"%s: chip_power_hardware_ctrl error, ret %d", __func__, ret);
++		return;
++	}
++	if (gpio_is_valid(cd->gpios.soc_pwr_gpio)) {
++		value = gpio_get_value(cd->gpios.soc_pwr_gpio);
++		printk(KERN_INFO"%s: soc_pwr_gpio value %d", __func__, value);
++	}
++	if (gpio_is_valid(cd->gpios.soc_en_gpio)) {
++		value = gpio_get_value(cd->gpios.soc_en_gpio);
++		printk(KERN_INFO"%s: soc_en_gpio value %d", __func__, value);
++	}
++	if (gpio_is_valid(cd->gpios.cs_gpio)) {
++		value = gpio_get_value(cd->gpios.cs_gpio);
++		printk(KERN_INFO"%s: cs_gpio value %d", __func__, value);
++	}
++	if (gpio_is_valid(cd->gpios.pa_pwr_gpio)) {
++		value = gpio_get_value(cd->gpios.pa_pwr_gpio);
++		printk(KERN_INFO"%s: pa_pwr_gpio value %d", __func__, value);
++	}
++	if (gpio_is_valid(cd->gpios.mcu_reset_gpio)) {
++		value = gpio_get_value(cd->gpios.mcu_reset_gpio);
++		printk(KERN_INFO"%s: mcu_reset_gpio value %d", __func__, value);
++	}
++	if (gpio_is_valid(cd->gpios.rd_ls_gpio)) {
++		value = gpio_get_value(cd->gpios.rd_ls_gpio);
++		printk(KERN_INFO"%s: rd_ls_gpio value %d", __func__, value);
++	}
++}
++
++static void print_data(u8 *buff, u32 len, char *tag)
++{
++	const u32 offset_limit = 800;
++	u32 i;
++	u32 offset = 0;
++	int ret;
++	int buff_len = len * 2 + 10; // buffer 10
++
++	char *out = kmalloc(buff_len, GFP_ATOMIC);
++	if (out == NULL) {
++		printk(KERN_ERR"%s: out mem malloc error", __func__);
++		return;
++	}
++
++	for (i = 0; i < len; i++) {
++		ret = sprintf(out + offset,
++			"%02x", buff[i] & 0xFF);
++		if (ret < 0) {
++			printk(KERN_INFO"buff gen is error");
++			break;
++		}
++		offset += ret;
++		if (offset >= offset_limit) {
++			out[offset] = 0;
++			printk(KERN_INFO"%s:%s", tag, out);
++			offset = 0;
++		}
++	}
++	out[offset] = 0;
++	printk(KERN_INFO"%s:%s", tag, out);
++	kfree(out);
++}
++
++static bool fw_device_start_handshake(void)
++{
++	u8 rx_value, tx_value;
++	u32 retry = BOOT_HANDSHAKE_RETRY_TIMES;
++
++	while (retry > 0) {
++		rx_value = 0;
++		rsmc_spi_read_x801(&rx_value, 1);
++		printk(KERN_INFO"%s: X801:dload << %c", __func__, rx_value);
++		if (rx_value != '$') {
++			retry--;
++			mdelay(BOOT_HANDSHAKE_RETRY_DELAY_TIME);
++			continue;
++		}
++		printk(KERN_INFO"%s: X801:dload >> 0xaa", __func__);
++		tx_value = FW_CNF_BYTE;
++		rsmc_spi_write_x801(&tx_value, 1);
++		rx_value = 0;
++		rsmc_spi_read_x801(&rx_value, 1);
++		printk(KERN_INFO"%s: X801:dload << 0x%x", __func__, rx_value);
++		if (rx_value != FW_REQ_BYTE) {
++			g_device_ctx.cause = EN_FAIL_HANDSHAKE_FAIL;
++			return false;
++		}
++		printk(KERN_INFO"%s: X801:dload >> 0x55", __func__);
++		tx_value = FW_REQ_BYTE;
++		rsmc_spi_write_x801(&tx_value, 1);
++		rx_value = 0;
++		rsmc_spi_read_x801(&rx_value, 1);
++		printk(KERN_INFO"%s: X801:dload << 0x%x", __func__, rx_value);
++		if (rx_value != FW_CNF_BYTE) {
++			printk(KERN_ERR"%s: X801:dload handshake fail", __func__);
++			g_device_ctx.cause = EN_FAIL_HANDSHAKE_FAIL;
++			return false;
++		}
++		printk(KERN_INFO"%s: X801:dload handshake succ", __func__);
++		return true;
++	}
++	g_device_ctx.cause = EN_FAIL_NOT_RECV_HT;
++	return false;
++}
++
++static bool fw_device_end_handshake(void)
++{
++	u8 tx_value = FW_REQ_BYTE;
++#ifdef NOT_IGNORE_HS_ACK
++	bool ret = false;
++	u8 rx_value = 0;
++#endif
++	printk(KERN_INFO"%s: X801:dload >> 0x55", __func__);
++	rsmc_spi_write_x801(&tx_value, 1);
++#ifdef NOT_IGNORE_HS_ACK
++	rsmc_spi_read_x801(&rx_value, 1);
++	printk(KERN_INFO"%s: X801:dload << 0x%x", __func__, rx_value);
++	ret = (rx_value == FW_CNF_BYTE) ? true : false;
++	return ret;
++#else
++	return true;
++#endif
++}
++
++static bool fw_block_write_crc(u32 cnt, const u8 *data, u32 len)
++{
++	u8 crc;
++	u8 rx_value;
++	u8 tx_buffer[FW_TRANS_BLOCK_SIZE] = {0};
++	u32 j;
++	u32 pos = 0;
++	u32 cur_len = FW_BLOCK_SIZE;
++	u32 index = 1;
++#ifdef FW_DIV_BLOCK
++	u32 trans_len;
++#endif
++	while (1) {
++		crc = 0;
++		memset_s(tx_buffer, sizeof(tx_buffer), 0x00, sizeof(tx_buffer));
++		// write start symbol
++		tx_buffer[0] = (index == cnt) ? '*' : '$';
++		crc ^= tx_buffer[0];
++		if (index == cnt)
++			cur_len = len - (index - 1) * FW_BLOCK_SIZE;
++		// write data length
++		tx_buffer[1] = (u8)(cur_len + 1);
++		crc ^= tx_buffer[1];
++		// write a block data
++		for (j = 0; j < cur_len; j++) {
++			tx_buffer[j + FW_BLOCK_HEAD_LEN] = data[pos + j];
++			crc ^= tx_buffer[j + FW_BLOCK_HEAD_LEN];
++		}
++#ifdef FW_DIV_BLOCK
++		trans_len = (cur_len + FW_BLOCK_HEAD_LEN) * FW_SPI_BUFFER_SIZE / FW_TRANS_BLOCK_SIZE;
++		rsmc_spi_write_x801(&tx_buffer[0], trans_len);
++		udelay(FW_SPI_UDELAY);
++		rsmc_spi_write_x801(&tx_buffer[trans_len], cur_len + FW_BLOCK_HEAD_LEN - trans_len);
++		udelay(FW_SPI_UDELAY);
++#else
++		rsmc_spi_write_x801(&tx_buffer[0], cur_len + FW_BLOCK_HEAD_LEN);
++#endif
++		// read CRC result
++		rx_value = 0;
++		rsmc_spi_read_x801(&rx_value, 1);
++		if (rx_value != crc) {
++			printk(KERN_ERR"%s: X801:dload id:%d/%d,crc:%d/%d", __func__, index, cnt, rx_value, crc);
++			break;
++		}
++		if (index >= cnt)
++			return fw_device_end_handshake();
++		pos += cur_len;
++		index++;
++	}
++	g_device_ctx.cause = EN_FAIL_FW_CRC_FAIL;
++	return false;
++}
++
++static bool rsmc_firmware_download_proc(void)
++{
++	u32 write_cnt;
++	u32 file_len = g_rsmc_fw_ctx.file_len;
++	bool ret = false;
++
++	printk(KERN_INFO"%s: rsmc fw start, file_len:%d", __func__, file_len);
++	if (!fw_device_start_handshake()) {
++		printk(KERN_ERR"%s: fw_device_start_handshake fail", __func__);
++		goto fw_return;
++	}
++	write_cnt = ((file_len % FW_BLOCK_SIZE == 0) ? (file_len / FW_BLOCK_SIZE) : (file_len / FW_BLOCK_SIZE + 1));
++	if (g_rsmc_fw_ctx.fw_buffer == NULL) {
++		printk(KERN_ERR"%s: fw_buffer is null\n", __func__);
++		goto fw_return;
++	}
++	ret = fw_block_write_crc(write_cnt, g_rsmc_fw_ctx.fw_buffer, file_len);
++fw_return:
++	if (ret)
++		printk(KERN_INFO"%s: firmware download success", __func__);
++	else
++		printk(KERN_ERR"%s: firmware download failure", __func__);
++	return ret;
++}
++
++static void rsmc_wait_sta_timeout(struct timer_list *t)
++{
++	struct msg_head msg = {0};
++	printk(KERN_INFO"%s", __func__);
++	msg.type = CMD_INTER_WAIT_STA_TIMEOUT;
++	msg.module = MODULE_TYPE_KNL;
++	msg.len = sizeof(struct msg_head);
++	rsmc_nl_dn_msg_notify_inter_nonblock((struct msg_head *)&msg);
++}
++
++static void rsmc_start_wait_sta_timer(void)
++{
++	printk(KERN_INFO"%s", __func__);
++	timer_setup(&g_device_ctx.wait_sta_timer, rsmc_wait_sta_timeout, TIMER_IRQSAFE);
++	g_device_ctx.wait_sta_timer.expires = jiffies + WAIT_STA_TIMEOUT;
++	add_timer(&g_device_ctx.wait_sta_timer);
++}
++
++static bool rsmc_firmware_download(void)
++{
++	u32 retry_times = BOOT_RETRY_TIMES;
++	printk(KERN_INFO"%s", __func__);
++	while (retry_times > 0) {
++		chip_power_on(true);
++		if (rsmc_firmware_download_proc()) {
++			g_device_ctx.is_chip_on = true;
++			set_spi_status(SPI_NORMAL);
++			rsmc_spi_irq_ctl_x801(true);
++			rsmc_start_wait_sta_timer();
++			return true;
++		} else {
++			chip_power_on(false);
++			g_device_ctx.is_chip_on = false;
++			retry_times--;
++		}
++	}
++	return false;
++}
++
++static void rsmc_stop_wait_sta_timer(void)
++{
++	printk(KERN_INFO"%s", __func__);
++	del_timer_sync(&g_device_ctx.wait_sta_timer);
++	if (g_device_ctx.recv_sta) {
++		if (g_rsmc_fw_ctx.fw_buffer != NULL)
++			vfree(g_rsmc_fw_ctx.fw_buffer);
++		g_rsmc_fw_ctx.fw_buffer = NULL;
++	} else {
++		struct enable_cnf_msg cnf_msg;
++		cnf_msg.head.type = CMD_UP_INIT_CNF;
++		cnf_msg.head.module = MODULE_TYPE_CTRL;
++		cnf_msg.head.len = sizeof(struct enable_cnf_msg);
++		cnf_msg.type = 1;
++		cnf_msg.result = 0;
++		printk(KERN_INFO"%s: retry remain %d times", __func__, g_device_ctx.wait_sta_retry_times);
++		if (g_device_ctx.wait_sta_retry_times == 0) {
++			if (g_rsmc_fw_ctx.fw_buffer != NULL)
++				vfree(g_rsmc_fw_ctx.fw_buffer);
++			g_rsmc_fw_ctx.fw_buffer = NULL;
++			g_device_ctx.is_chip_on = true;
++			rsmc_disable(false);
++			cnf_msg.cause = EN_FAIL_NO_STA;
++			send_msg_to_ctrl_x801((struct msg_head *)&cnf_msg);
++			return;
++		}
++		g_device_ctx.wait_sta_retry_times--;
++		rsmc_spi_irq_ctl_x801(false);
++		atomic_inc(&g_rsmc_spi_ctx.spi_irq);
++		rsmc_spi_recv();
++		chip_power_on(false);
++		g_device_ctx.is_chip_on = false;
++		if (!rsmc_firmware_download()) {
++			if (g_rsmc_fw_ctx.fw_buffer != NULL)
++				vfree(g_rsmc_fw_ctx.fw_buffer);
++			g_rsmc_fw_ctx.fw_buffer = NULL;
++			cnf_msg.cause = g_device_ctx.cause;
++			send_msg_to_ctrl_x801((struct msg_head *)&cnf_msg);
++		}
++	}
++}
++
++static void get_ant_gpio_value(const struct smc_core_data *cd)
++{
++	u32 get_value;
++
++	if (cd == NULL)
++		return;
++
++	if (gpio_is_valid(cd->gpios.vc1_ant_gpio)) {
++		get_value = gpio_get_value(cd->gpios.vc1_ant_gpio);
++		printk(KERN_INFO"%s: vc1_ant_gpio %d get:%d",
++			__func__, cd->gpios.vc1_ant_gpio, get_value);
++	}
++
++	if (gpio_is_valid(cd->gpios.vc2_ant_gpio)) {
++		get_value = gpio_get_value(cd->gpios.vc2_ant_gpio);
++		printk(KERN_INFO"%s: vc2_ant_gpio %d get:%d",
++			__func__, cd->gpios.vc2_ant_gpio, get_value);
++	}
++
++	if (gpio_is_valid(cd->gpios.vc3_ant_gpio)) {
++		get_value = gpio_get_value(cd->gpios.vc3_ant_gpio);
++		printk(KERN_INFO"%s: vc3_ant_gpio %d get:%d",
++			__func__, cd->gpios.vc3_ant_gpio, get_value);
++	}
++
++	if (gpio_is_valid(cd->gpios.tx_ant_gpio)) {
++		get_value = gpio_get_value(cd->gpios.tx_ant_gpio);
++		printk(KERN_INFO"%s: tx_ant_gpio %d get:%d",
++			__func__, cd->gpios.tx_ant_gpio, get_value);
++	}
++
++	if (gpio_is_valid(cd->gpios.rx_ant_gpio)) {
++		get_value = gpio_get_value(cd->gpios.rx_ant_gpio);
++		printk(KERN_INFO"%s: rx_ant_gpio %d get:%d",
++			__func__, cd->gpios.rx_ant_gpio, get_value);
++	}
++}
++
++static void enable_default_ant(void)
++{
++	if(is_pic_mode != 0){
++		printk(KERN_INFO"@law not default");
++		return;
++	}
++	struct smc_core_data *cd = smc_get_core_data_x801();
++	if (cd == NULL)
++		return;
++	printk(KERN_INFO"@ant %s", __func__);
++	g_device_ctx.ant_status = RSMC_RNSS_RX;
++	get_ant_gpio_value(cd);
++	if (gpio_is_valid(cd->gpios.rx_ant_gpio))
++		gpio_set_value(cd->gpios.rx_ant_gpio, GPIO_LOW);
++	if (gpio_is_valid(cd->gpios.tx_ant_gpio))
++		gpio_set_value(cd->gpios.tx_ant_gpio, GPIO_LOW);
++	/*if (gpio_is_valid(cd->gpios.vc1_ant_gpio))
++		gpio_set_value(cd->gpios.vc1_ant_gpio, cd->gpios.vc1_default_value);*/
++	if (gpio_is_valid(cd->gpios.vc2_ant_gpio))
++		gpio_set_value(cd->gpios.vc2_ant_gpio, cd->gpios.vc2_default_value);
++	if (gpio_is_valid(cd->gpios.vc3_ant_gpio))
++		gpio_set_value(cd->gpios.vc3_ant_gpio, cd->gpios.vc3_default_value);
++	get_ant_gpio_value(cd);
++}
++
++static void enable_tx_ant(void)
++{
++	if(is_pic_mode == 2 && is_sent_last == 1){
++		printk(KERN_INFO"@law not tx");
++		return;
++	}
++	struct smc_core_data *cd = smc_get_core_data_x801();
++	if (cd == NULL)
++		return;
++	printk(KERN_INFO"@ant %s", __func__);
++	g_device_ctx.ant_status = RSMC_RDSS_TX;
++	get_ant_gpio_value(cd);
++	/*if (gpio_is_valid(cd->gpios.vc1_ant_gpio))
++		gpio_set_value(cd->gpios.vc1_ant_gpio, GPIO_HIGH);*/
++	if (gpio_is_valid(cd->gpios.vc2_ant_gpio))
++		gpio_set_value(cd->gpios.vc2_ant_gpio, GPIO_HIGH);
++	if (gpio_is_valid(cd->gpios.vc3_ant_gpio))
++		gpio_set_value(cd->gpios.vc3_ant_gpio, !cd->gpios.vc3_default_value);
++	if (gpio_is_valid(cd->gpios.rx_ant_gpio))
++		gpio_set_value(cd->gpios.rx_ant_gpio, GPIO_LOW);
++	if (gpio_is_valid(cd->gpios.tx_ant_gpio))
++		gpio_set_value(cd->gpios.tx_ant_gpio, GPIO_HIGH);
++	get_ant_gpio_value(cd);
++}
++
++static void enable_rx_ant(void)
++{
++	struct smc_core_data *cd = smc_get_core_data_x801();
++	if (cd == NULL)
++		return;
++	printk(KERN_INFO"@ant %s", __func__);
++	g_device_ctx.ant_status = RSMC_RDSS_RX;
++	get_ant_gpio_value(cd);
++	/*if (gpio_is_valid(cd->gpios.vc1_ant_gpio))
++		gpio_set_value(cd->gpios.vc1_ant_gpio, GPIO_LOW);*/
++	if (gpio_is_valid(cd->gpios.vc2_ant_gpio))
++		gpio_set_value(cd->gpios.vc2_ant_gpio, GPIO_LOW);
++	if (gpio_is_valid(cd->gpios.vc3_ant_gpio))
++		gpio_set_value(cd->gpios.vc3_ant_gpio, !cd->gpios.vc3_default_value);
++	if (gpio_is_valid(cd->gpios.tx_ant_gpio))
++		gpio_set_value(cd->gpios.tx_ant_gpio, GPIO_LOW);
++	if (gpio_is_valid(cd->gpios.rx_ant_gpio))
++		gpio_set_value(cd->gpios.rx_ant_gpio, GPIO_HIGH);
++	get_ant_gpio_value(cd);
++}
++
++static void dtx_rsp_ant_ctrl(const char *data)
++{
++	int ret, res;
++	char *cmd = NULL;
++	if (data == NULL)
++		return;
++	cmd = strstr(data, "$DTX");
++	if (cmd == NULL)
++		return;
++
++	ret = sscanf(cmd, "$DTX,%d", &res);
++	if (ret <= 0) {
++		printk(KERN_ERR"%s: DTX param fail", __func__);
++		return;
++	}
++	if (res == CMD_TX_CMD_ACK){
++          	printk(KERN_INFO"%s @law do not change ant", __func__);
++		return;
++        }
++	if (g_device_ctx.dtx_status == RSMC_RNSS_RX_AFTER_DTX)
++		enable_default_ant();
++	else if (g_device_ctx.dtx_status == RSMC_RDSS_RX_AFTER_DTX)
++		enable_rx_ant();
++}
++
++static void stx_rsp_ant_ctrl(const char *data)
++{
++	int ret, res;
++	char *cmd = NULL;
++	if (data == NULL)
++		return;
++	cmd = strstr(data, "$STX");
++	if (cmd == NULL)
++		return;
++	ret = sscanf(cmd, "$STX,%d", &res);
++	if (ret <= 0) {
++		printk(KERN_ERR"%s: STX param fail", __func__);
++		return;
++	}
++	if (res != CMD_TX_CMD_ACK)
++		enable_default_ant();
++}
++
++static void ac3_rsp_ant_ctrl(const char *data)
++{
++	int ret, res;
++	char *cmd = NULL;
++	if (data == NULL)
++		return;
++	cmd = strstr(data, "$AC3");
++	if (cmd == NULL)
++		return;
++	ret = sscanf(cmd, "$AC3,%d", &res);
++	if (ret <= 0) {
++		printk(KERN_ERR"%s: AC3 param fail", __func__);
++		return;
++	}
++	if (res != CMD_SUCC)
++		enable_default_ant();
++}
++
++static void los_rsp_ant_ctrl(const char *data)
++{
++	int ret, freq;
++	char *cmd = NULL;
++	if (data == NULL)
++		return;
++	cmd = strstr(data, "$LOS");
++	if (cmd == NULL)
++		return;
++	ret = sscanf(cmd, "$LOS,%d", &freq);
++	if (ret <= 0) {
++		printk(KERN_ERR"%s: LOS param fail", __func__);
++		return;
++	}
++	if (freq == RX_FREQ_S2C)
++		enable_default_ant();
++}
++
++static void rsp_cmd_ant_ctrl(const struct any_msg *msg)
++{
++	if (msg == NULL)
++		return;
++	dtx_rsp_ant_ctrl(msg->data);
++	stx_rsp_ant_ctrl(msg->data);
++	ac3_rsp_ant_ctrl(msg->data);
++	los_rsp_ant_ctrl(msg->data);
++}
++
++void spi_recv_data_proc(char *data, int len)
++{
++	struct any_msg msg;
++	msg.head.type = CMD_UP_ANY_IND;
++	msg.head.module = MODULE_TYPE_CTRL;
++	msg.head.len = sizeof(struct any_msg);
++	memcpy_s(msg.data, sizeof(msg.data), data, len);
++	rsp_cmd_ant_ctrl((struct any_msg *)&msg);
++	send_msg_to_ctrl_x801((struct msg_head *)&msg);
++}
++
++static void rsmc_stop_spi_recv_timer(void)
++{
++	printk(KERN_INFO"%s: spi_status:%d", __func__, g_rsmc_spi_ctx.spi_status);
++	if (g_rsmc_spi_ctx.spi_recv_timer_running) {
++		printk(KERN_INFO"%s: del spi recv timer", __func__);
++		del_timer_sync(&g_rsmc_spi_ctx.spi_recv_timer);
++		g_rsmc_spi_ctx.spi_recv_timer_running = false;
++	}
++	if (g_rsmc_spi_ctx.spi_status != SPI_NORMAL) {
++		set_spi_status(SPI_NORMAL);
++		up_spi_sema();
++	}
++	printk(KERN_INFO"%s: end", __func__);
++}
++
++static void rsmc_spi_recv_callback(struct timer_list *t)
++{
++	struct msg_head msg = {0};
++	printk(KERN_INFO"%s", __func__);
++	msg.type = CMD_INTER_STOP_SPI_TIMER;
++	msg.module = MODULE_TYPE_KNL;
++	msg.len = sizeof(struct msg_head);
++	rsmc_nl_dn_msg_notify_inter_nonblock((struct msg_head *)&msg);
++}
++
++void rsmc_start_spi_recv_timer(void)
++{
++	printk(KERN_INFO"%s: spi_status:%d", __func__, g_rsmc_spi_ctx.spi_status);
++	if (g_rsmc_spi_ctx.spi_recv_timer_running) {
++		printk(KERN_INFO"%s: spi_recv_timer is already running!", __func__);
++		return;
++	}
++	g_rsmc_spi_ctx.spi_status = SPI_RECV;
++	g_rsmc_spi_ctx.spi_recv_timer_running = true;
++	timer_setup(&g_rsmc_spi_ctx.spi_recv_timer, rsmc_spi_recv_callback, TIMER_IRQSAFE);
++	g_rsmc_spi_ctx.spi_recv_timer.expires = jiffies + HZ;
++	add_timer(&g_rsmc_spi_ctx.spi_recv_timer);
++	printk(KERN_INFO"%s: end", __func__);
++}
++
++void rsmc_spi_recv_proc(void)
++{
++	atomic_inc(&g_rsmc_spi_ctx.spi_irq);
++	up_spi_sema();
++}
++
++u32 sta(char *data)
++{
++	struct sta_info info;
++        //struct *sta_info info;
++	int crc, ret;
++	char *cmd = NULL;
++        //info = kzalloc();
++	if (g_device_ctx.recv_sta)
++		return STA_NONE;
++	if (data == NULL)
++		return STA_NONE;
++	cmd = strstr(data, "$STA");
++	if (cmd == NULL)
++		return STA_NONE;
++	ret = memset_s(&info, sizeof(struct sta_info), 0, sizeof(struct sta_info));
++	if (ret != EOK)
++		printk(KERN_ERR"%s: memset_s fail", __func__);
++	/*ret = sscanf(cmd, "$STA,%[0-9a-zA-Z],%[0-9a-zA-Z],%d,%d,%d,%d,%d,%d,%d*%x\r\n",
++		info.soc_ver, info.fw_ver, &info.cpu_freq, &info.aux_adc,
++		&info.rfspi_check, &info.bbreg_check, &info.agc, &info.power, &info.polar_check, &crc);*/
++	printk(KERN_INFO"%s: cmd is %s,data is %s", __func__,cmd,data);
++	ret = sscanf(cmd, "$STA,%s,%s,%d,%d,%d,%d,%d,%d,%d*%x\r\n",
++		info.soc_ver, info.fw_ver, &info.cpu_freq, &info.aux_adc,
++		&info.rfspi_check, &info.bbreg_check, &info.agc, &info.power, &info.polar_check, &crc);
++	if (ret <= 0) {
++		printk(KERN_ERR"%s: sscanf_s fail，ret is %d", __func__,ret);
++		return STA_NONE;
++	}
++	printk(KERN_INFO"%s: soc:%s,fw:%s,cpu:%d,adc:%d,rfspi:%d,bbreg:%d,agc:%d,power:%d,polar:%d",
++		__func__, info.soc_ver, info.fw_ver, info.cpu_freq, info.aux_adc, info.rfspi_check,
++		info.bbreg_check, info.agc, info.power, info.polar_check);
++	if ((info.rfspi_check != 0) || (info.bbreg_check != 0) || (info.polar_check != 0))
++		return STA_FAIL;
++	rsmc_start_heartbeat_x801();
++	g_device_ctx.recv_sta = true;
++	return STA_SUCC;
++}
++
++static int hexCharToValue(char ch) {
++    if (ch >= '0' && ch <= '9') {
++        return ch - '0';
++    } else if (ch >= 'A' && ch <= 'F') {
++        return ch - 'A' + 10;
++    } else if (ch >= 'a' && ch <= 'f') {
++        return ch - 'a' + 10;
++    } else {
++        return -1; // 非法字符
++    }
++}
++
++static char ValueTohexChar(int val) {
++    if (val >= 0 && val <= 9) {
++        return val + '0';
++    } else if (val >= 0xA && val <= 0xF) {
++        return val + 'A' - 10;
++    }else
++      return 0;
++}
++
++static void AddXorCheck(char* data)
++{
++  int i = 0;
++  char result = 0;
++  int len = 0;
++  
++  len = strchr(data, '*')-data;
++  
++  for (i = 1;i<len;i++)
++  {
++    result ^= data[i];
++  }
++  
++  char High = ValueTohexChar(result >> 4);
++  char Low = ValueTohexChar(result & 0x0F);
++  
++  data[len+1] = High;
++  data[len+2] = Low;
++}
++
++static void convertBytetoArray(char* src,char* result,int len)
++{
++  int i = 0;
++  for (i = 0;i<2*len;i++)
++  {
++    if (i%2 == 0)
++      result[i] = ValueTohexChar(src[i/2] >> 4);
++    else
++      result[i] = ValueTohexChar(src[i/2] & 0xF);
++  }
++  
++}
++
++static void convertlonglongtobytes(long long num, char* bytes)
++{
++  char temp_bytes[6] = {0};
++  long long  temp = num<<6;
++  
++  temp_bytes[0] = (temp>>40)&0xFF;
++  temp_bytes[1] = (temp>>32)&0xFF;
++  temp_bytes[2] = (temp>>24)&0xFF;
++  temp_bytes[3] = (temp>>16)&0xFF;
++  temp_bytes[4] = (temp>>8)&0xFF;
++  temp_bytes[5] = temp&0xFF;
++  
++  temp_bytes[0] |= 0x10;
++  
++  convertBytetoArray(temp_bytes,&bytes[12],6);
++    
++  AddXorCheck(bytes);
++}
++
++static size_t hexStringToBytes(const char *hexString, unsigned char* bytes, size_t len) {
++    if (len % 2 != 0) {
++        return 0; // 十六进制字符串的长度必须为偶数
++    }
++
++    size_t i, j;
++    for (i = 0, j = 0; i < len; i += 2, j++) {
++        int high = hexCharToValue(hexString[i]);
++        int low = hexCharToValue(hexString[i + 1]);
++        if (high == -1 || low == -1) {
++            return 0; // 包含非法字符
++        }
++        bytes[j] = (high << 4) | low;
++    }
++    return j; // 返回实际转换的字节数
++}
++
++static void convertchartobytes(unsigned char ID, char* bytes)
++{
++  unsigned char temp = 0;
++  
++  hexStringToBytes(&bytes[22],&temp,2);
++  
++  temp &= 0xC1;
++  
++  temp |= ID<<1;
++  
++  convertBytetoArray((char*)&temp,&bytes[22],1);
++  
++  AddXorCheck(bytes);
++}
++
++static void rsmc_spi_recv(void)
++{
++	u8 read_cmd[] = {0xaa, 0xaa};
++	//char rx_buf[SPI_MAX_FRAME_LEN + 1] = {0};
++	char *rx_buf = NULL;
++	u32 head, len, data_id;
++	char *data = NULL;
++	if (!g_device_ctx.is_chip_on)
++		return;
++	rx_buf = kzalloc(2*SPI_MAX_FRAME_LEN,GFP_DMA);
++	rsmc_spi_read_x801(rx_buf, SPI_MAX_FRAME_LEN);
++	head = (u32)rx_buf[FW_SPI_HEAD_IDX];
++	len = (u32)rx_buf[FW_SPI_LEN_IDX];
++	data_id = (u32)rx_buf[FW_SPI_ID_IDX];
++	data = (char *)&rx_buf[FW_SPI_DATA_IDX];
++	print_data(rx_buf, SPI_MAX_FRAME_LEN, "X801 RECV");
++	if (head != FW_SPI_HEAD_DATA) {
++		rsmc_start_spi_recv_timer();
++		rsmc_spi_write_x801(read_cmd, SPI_REV_START_WRITE_NUM);
++		atomic_dec(&g_rsmc_spi_ctx.spi_irq);
++		printk(KERN_INFO"%s: spi_irq:%d", __func__, (u32)atomic_read(&g_rsmc_spi_ctx.spi_irq));
++		kfree(rx_buf);
++		return;
++	}
++	if (len == FW_SPI_HEAD_DATA && data_id == FW_SPI_HEAD_DATA) {
++		rsmc_start_spi_recv_timer();
++		rsmc_spi_write_x801(read_cmd, SPI_REV_START_WRITE_NUM);
++		atomic_dec(&g_rsmc_spi_ctx.spi_irq);
++		printk(KERN_INFO"%s: spi_irq:%d", __func__, (u32)atomic_read(&g_rsmc_spi_ctx.spi_irq));
++		kfree(rx_buf);
++		return;
++	}
++	rx_buf[len] = '\0';
++	printk(KERN_INFO"X801_DATA << %x|%d|%d|%s", head, len, data_id, data);
++	atomic_dec(&g_rsmc_spi_ctx.spi_irq);
++	printk(KERN_INFO"%s: spi_irq:%d", __func__, (u32)atomic_read(&g_rsmc_spi_ctx.spi_irq));
++	rsmc_stop_spi_recv_timer();
++	if (sta(data) != STA_FAIL){
++		char* cmd = NULL;
++          	cmd = strstr(data, "$DRX,0");
++          	if((is_pic_mode == 2) && (cmd != NULL)){
++                      int tmp1 = hexCharToValue(data[23]) & 0x01;
++                      int tmp2 = hexCharToValue(data[24]) & 0x0e;
++                      //printk(KERN_INFO"@law $drx 0 here %d, %d", tmp1, tmp2);
++                      if( tmp1 == 1 && tmp2  == 0){
++                        rsmc_update_soc_rx_jiffies();
++                      	printk(KERN_INFO"@law intercept $drx");
++			kfree(rx_buf);
++                        return;
++                      }
++                }
++		spi_recv_data_proc(data, len);
++		cmd = strstr(data, "$DTX,0");
++          	//picture mode
++		if (cmd != NULL && is_pic_mode == 1){
++                      is_sent_last = 0;
++                      is_sending = 1;
++                      char temp_data[] = "$DRX,0,16,0,11184cc1b1c00000000000000000000000000000000000000000*45";
++                      convertlonglongtobytes(current_Num,temp_data);
++                      convertchartobytes(current_ServerID,temp_data);
++                      printk(KERN_INFO"temp_data = %s", temp_data);
++                      spi_recv_data_proc(temp_data, 72);
++                }
++          	cmd = strstr(data, "$TST");
++          	if (cmd != NULL && is_pic_mode == 2){
++                      rsmc_update_soc_rx_jiffies();
++                      char cmd2[] = "$TRK,2*53\r\n";
++                      printk(KERN_INFO"@law $TRK,2");
++          	      rsmc_spi_write_x801(cmd2, strlen(cmd2));
++                }
++		if (is_pic_mode == 2 && strstr(data, "$DTX,3") != NULL){
++		      is_sent_last = 1;
++		      is_sending = 0;
++		      printk(KERN_INFO"@law set is_sent_last as 1");
++		}
++        }
++	rsmc_update_soc_rx_jiffies();
++	kfree(rx_buf);
++	printk(KERN_INFO"%s: exit", __func__);
++}
++
++void up_spi_sema(void)
++{
++	up(&g_rsmc_spi_ctx.sema);
++}
++
++int rsmc_spi_msg_thread(void *data)
++{
++	struct msg_entity *msg = NULL;
++	printk(KERN_INFO"%s: enter", __func__);
++	while (!kthread_should_stop()) {
++		down(&g_rsmc_spi_ctx.sema);
++		if (g_rsmc_spi_ctx.rsmc_spi_exit) {
++			printk(KERN_INFO"%s: rsmc_spi_exit:%d", __func__, (u32)g_rsmc_spi_ctx.rsmc_spi_exit);
++			break;
++		}
++		printk(KERN_INFO"%s: spi_status:%d,spi_irq:%d", __func__,
++			g_rsmc_spi_ctx.spi_status, (u32)atomic_read(&g_rsmc_spi_ctx.spi_irq));
++		while (atomic_read(&g_rsmc_spi_ctx.spi_irq) > 0)
++			rsmc_spi_recv();
++		if (g_rsmc_spi_ctx.spi_status != SPI_RECV) {
++			set_spi_status(SPI_TRANS);
++			msg = rsmc_nl_dn_get_spi_msg();
++			while (msg != NULL) {
++				rsmc_process_cmd_x801(&msg->msg);
++				kfree(msg);
++				msg = rsmc_nl_dn_get_spi_msg();
++			}
++			set_spi_status(SPI_NORMAL);
++		}
++	}
++	g_rsmc_spi_ctx.task = NULL;
++	printk(KERN_INFO"%s: exit", __func__);
++	return 0;
++}
++
++static bool recv_fw_data_buffer(struct enable_msg *msg)
++{
++	int ret;
++	u32 start_idx;
++
++	if (msg == NULL) {
++		printk(KERN_ERR"%s: msg null", __func__);
++		return false;
++	}
++	g_rsmc_fw_ctx.file_len = msg->file_len;
++	if ((g_rsmc_fw_ctx.file_len <= 0) || (msg->data_block_len <= 0)) {
++		printk(KERN_ERR"%s: data err file_len:%d,block_idx:%d,block_len:%d",
++			__func__, msg->file_len, msg->data_block_idx, msg->data_block_len);
++		return false;
++	}
++	if (msg->data_block_idx == 0) {
++		if (g_rsmc_fw_ctx.fw_buffer != NULL)
++			vfree(g_rsmc_fw_ctx.fw_buffer);
++		g_rsmc_fw_ctx.fw_buffer = vmalloc(g_rsmc_fw_ctx.file_len);
++		if (g_rsmc_fw_ctx.fw_buffer == NULL) {
++			printk(KERN_ERR"%s:fw_buffer request memory fail\n", __func__);
++			return false;
++		}
++		ret = memset_s(g_rsmc_fw_ctx.fw_buffer, g_rsmc_fw_ctx.file_len, 0x00, g_rsmc_fw_ctx.file_len);
++		if (ret != EOK) {
++			vfree(g_rsmc_fw_ctx.fw_buffer);
++			g_rsmc_fw_ctx.fw_buffer = NULL;
++			return false;
++		}
++		g_rsmc_fw_ctx.every_block_len = msg->data_block_len;
++		g_rsmc_fw_ctx.write_cnt = ((g_rsmc_fw_ctx.file_len % g_rsmc_fw_ctx.every_block_len == 0) ?
++			(g_rsmc_fw_ctx.file_len / g_rsmc_fw_ctx.every_block_len) :
++			(g_rsmc_fw_ctx.file_len / g_rsmc_fw_ctx.every_block_len + 1));
++	}
++	if (g_rsmc_fw_ctx.fw_buffer == NULL) {
++		printk(KERN_INFO"%s: fw_buffer is NULL", __func__);
++		return false;
++	}
++	start_idx = msg->data_block_idx * g_rsmc_fw_ctx.every_block_len;
++	ret = memcpy_s(g_rsmc_fw_ctx.fw_buffer + start_idx, g_rsmc_fw_ctx.file_len,
++		(char*)(msg + 1), msg->data_block_len);
++	if (ret != EOK) {
++		vfree(g_rsmc_fw_ctx.fw_buffer);
++		g_rsmc_fw_ctx.fw_buffer = NULL;
++		return false;
++	}
++	printk(KERN_INFO"%s: sum:%d,file_len:%d,every_block_len:%d,block_len:%d,block_idx:%d",
++		__func__, g_rsmc_fw_ctx.write_cnt, g_rsmc_fw_ctx.file_len, g_rsmc_fw_ctx.every_block_len,
++		msg->data_block_len, msg->data_block_idx);
++	return true;
++}
++
++static void exit_spi_task(void)
++{
++	g_rsmc_spi_ctx.rsmc_spi_exit = true;
++	up(&g_rsmc_spi_ctx.sema);
++	printk(KERN_INFO"%s: g_rsmc_spi_ctx sema", __func__);
++}
++
++static void rsmc_disable(bool send_ack)
++{
++	struct enable_cnf_msg msg_resp;
++	msg_resp.head.type = CMD_UP_INIT_CNF;
++	msg_resp.head.module = MODULE_TYPE_CTRL;
++	msg_resp.head.len = sizeof(struct enable_cnf_msg);
++	msg_resp.result = 1;
++	msg_resp.type = 0;
++	if (!g_device_ctx.is_chip_on) {
++		printk(KERN_INFO"%s: soc already off", __func__);
++		if (send_ack)
++			send_msg_to_ctrl_x801((struct msg_head *)&msg_resp);
++		return;
++	}
++	printk(KERN_INFO"%s: enter", __func__);
++	rsmc_spi_irq_ctl_x801(false);
++	enable_default_ant();
++	g_device_ctx.dtx_status = RSMC_RNSS_RX_AFTER_DTX;
++	chip_power_on(false);
++	g_device_ctx.is_chip_on = false;
++	rsmc_clear_dn_inter_msg_list();
++	rsmc_clear_dn_spi_msg_list();
++	printk(KERN_INFO"%s: clear msg list done", __func__);
++	rsmc_stop_heartbeat_x801();
++	printk(KERN_INFO"%s: rsmc_stop_heartbeat_x801", __func__);
++	exit_spi_task();
++	printk(KERN_INFO"%s: exit_spi_task", __func__);
++	if (send_ack)
++		send_msg_to_ctrl_x801((struct msg_head *)&msg_resp);
++	printk(KERN_INFO"%s: exit", __func__);
++}
++
++static bool rsmc_create_spi_task(void)
++{
++	struct sched_param param;
++	if (g_rsmc_spi_ctx.task == NULL) {
++		sema_init(&g_rsmc_spi_ctx.sema, 0);
++		g_rsmc_spi_ctx.rsmc_spi_exit = false;
++		g_rsmc_spi_ctx.task = kthread_run(rsmc_spi_msg_thread, NULL, "rsmc_spi_msg_thread");
++		if (IS_ERR(g_rsmc_spi_ctx.task)) {
++			printk(KERN_ERR"%s: failed to create thread", __func__);
++			g_rsmc_spi_ctx.task = NULL;
++			return false;
++		}
++		param.sched_priority = MAX_RT_PRIO - 1;
++		sched_setscheduler(g_rsmc_spi_ctx.task, SCHED_FIFO, &param);
++	}
++	return true;
++}
++
++static void rsmc_enable(struct enable_msg *msg)
++{
++	bool ret;
++	struct enable_cnf_msg cnf_msg;
++	cnf_msg.head.type = CMD_UP_INIT_CNF;
++	cnf_msg.head.module = MODULE_TYPE_CTRL;
++	cnf_msg.head.len = sizeof(struct enable_cnf_msg);
++	cnf_msg.type = 1;
++	cnf_msg.result = 0;
++	cnf_msg.cause = EN_FAIL_OTHER;
++	g_device_ctx.cause = EN_SUCC;
++	if (msg == NULL) {
++		send_msg_to_ctrl_x801((struct msg_head *)&cnf_msg);
++		return;
++	}
++	if (g_device_ctx.is_chip_on)
++		rsmc_disable(false);
++	if (!rsmc_create_spi_task()) {
++		send_msg_to_ctrl_x801((struct msg_head *)&cnf_msg);
++		return;
++	}
++	ret = recv_fw_data_buffer(msg);
++	if (!ret) {
++		if (g_rsmc_fw_ctx.fw_buffer != NULL)
++			vfree(g_rsmc_fw_ctx.fw_buffer);
++		g_rsmc_fw_ctx.fw_buffer = NULL;
++	}
++	if (msg->data_block_idx == g_rsmc_fw_ctx.write_cnt - 1) {
++		enable_default_ant();
++		g_device_ctx.dtx_status = RSMC_RNSS_RX_AFTER_DTX;
++		g_device_ctx.recv_sta = false;
++		g_device_ctx.wait_sta_retry_times = WAIT_STA_RETRY_TIMES;
++		ret = rsmc_firmware_download();
++		if (!ret) {
++			if (g_rsmc_fw_ctx.fw_buffer != NULL)
++				vfree(g_rsmc_fw_ctx.fw_buffer);
++			g_rsmc_fw_ctx.fw_buffer = NULL;
++		}
++	}
++	ret ? (cnf_msg.result = 1) : (cnf_msg.result = 0);
++	cnf_msg.cause = g_device_ctx.cause;
++	send_msg_to_ctrl_x801((struct msg_head *)&cnf_msg);
++}
++
++void rsmc_set_init_x801(struct enable_msg *msg)
++{
++	if (msg == NULL) {
++		printk(KERN_ERR"%s: msg null", __func__);
++		return;
++	}
++	mutex_lock(&g_device_ctx.access_mutex);
++	if (msg->status == 1) {
++		printk(KERN_INFO"%s: enable", __func__);
++		rsmc_enable(msg);
++	} else {
++		printk(KERN_INFO"%s: disable", __func__);
++		if (msg->head.type == CMD_INTER_INIT_REQ)
++			rsmc_disable(false);
++		else
++			rsmc_disable(true);
++	}
++	mutex_unlock(&g_device_ctx.access_mutex);
++}
++
++static void rsmc_init_msg_proc(struct enable_msg *msg)
++{
++	rsmc_set_init_x801(msg);
++}
++
++static void rna_req_ant_ctrl(const char *data)
++{
++	char *cmd = NULL;
++	if (data == NULL)
++		return;
++	cmd = strstr(data, "$RNA");
++	if (cmd == NULL)
++		return;
++	enable_default_ant();
++}
++
++static void rda_req_ant_ctrl(const char *data)
++{
++	int ret, status;
++	char *cmd = NULL;
++	if (data == NULL)
++		return;
++	cmd = strstr(data, "$RDA");
++	if (cmd == NULL)
++		return;
++	ret = sscanf(cmd, "$RDA,%d", &status);
++	if (ret <= 0) {
++		printk(KERN_ERR"%s: RDA param fail", __func__);
++		return;
++	}
++	printk(KERN_INFO"%s: enable rx status: %d", __func__, status);
++	(status == 1) ? enable_rx_ant() : enable_default_ant();
++}
++
++static void srx_req_ant_ctrl(const char *data)
++{
++	int status, freq, ret;
++	char *cmd = NULL;
++	if (data == NULL)
++		return;
++	cmd = strstr(data, "$SRX");
++	if (cmd == NULL)
++		return;
++	ret = sscanf(cmd, "$SRX,%d,%d", &status, &freq);
++	if (ret <= 0) {
++		printk(KERN_ERR"%s: SRX param fail", __func__);
++		return;
++	}
++	printk(KERN_INFO"%s: srx status:%d,freq:%d", __func__, status, freq);
++	if (freq == RX_FREQ_S2C)
++		(status == 1) ? enable_rx_ant() : enable_default_ant();
++	else
++		enable_default_ant();
++}
++
++static void stx_req_ant_ctrl(const char *data)
++{
++	char *cmd = NULL;
++	if (data == NULL)
++		return;
++	cmd = strstr(data, "$STX");
++	if (cmd == NULL)
++		return;
++	enable_tx_ant();
++}
++
++static void dtx_req_ant_ctrl(const char *data)
++{
++	char *cmd = NULL;
++	if (data == NULL)
++		return;
++	cmd = strstr(data, "$DTX");
++	if (cmd == NULL)
++		return;
++	enable_tx_ant();
++}
++
++static void req_cmd_ant_ctrl(const char *data)
++{
++	dtx_req_ant_ctrl(data);
++	rna_req_ant_ctrl(data);
++	rda_req_ant_ctrl(data);
++	stx_req_ant_ctrl(data);
++	srx_req_ant_ctrl(data);
++}
++
++static void rsmc_any_msg_proc(struct any_msg *msg)
++{
++  	if (strstr(msg->data, "$TRK,1") != NULL && is_pic_mode == 1 && is_sending == 1){
++          printk(KERN_INFO"@law intercept trk 1");
++          return;
++        }
++  	if (strstr(msg->data, "$TRK,0") != NULL && is_pic_mode == 2 && is_sent_last == 1){
++          printk(KERN_INFO"@law intercept trk 0");
++          return;
++        }
++  	if (strstr(msg->data, "$RDA,0") != NULL && is_pic_mode == 2){
++          rsmc_update_soc_tx_jiffies();
++          printk(KERN_INFO"@law intercept $RDA,0");
++          return;
++        }
++  	if (strstr(msg->data, "$RNA") != NULL && is_pic_mode == 2){
++          rsmc_update_soc_tx_jiffies();
++          printk(KERN_INFO"@law intercept $RNA");
++          return;
++        }
++  
++	req_cmd_ant_ctrl(msg->data);
++	printk(KERN_INFO"X801_DATA >> %s", msg->data);
++        rsmc_spi_write_x801(msg->data, strlen(msg->data));
++	rsmc_update_soc_tx_jiffies();
++}
++
++static int findFourthOccurrence(const char *str, char ch) {
++    int count = 0; // 用于计数字符出现的次数
++    int position = -1; // 用于存储位置
++
++    // 遍历字符串
++    for (int i = 0; str[i] != '\0'; i++) {
++        if (str[i] == ch) {
++            count++;
++            if (count == 4) {
++                // 第四次遇到该字符
++                position = i;
++                break;
++            }
++        }
++    }
++
++    return position;
++}
++
++static long long extractPhoneNum(const char *data)
++{
++  long long phoneNum = 0;
++  
++  int data_index = 0;
++  
++  unsigned char bytes[6] ={0};
++  
++  data_index = findFourthOccurrence(data,',');
++  
++  hexStringToBytes(&data[data_index+1],bytes,12);
++  
++  for (int i = 0; i < 6; ++i) {
++        phoneNum |= (long long)(bytes[5 - i]) << (8 * i);
++  }
++  
++  phoneNum = phoneNum >> 5;
++  phoneNum &= 0x1FFFFFFFFF;
++  
++  return phoneNum;
++  
++}
++
++static unsigned char extractServerID(const char *data)
++{
++  int data_index = 0;
++  
++  unsigned char ServerID = 0;
++  
++  data_index = findFourthOccurrence(data,',');
++  
++  hexStringToBytes(&data[data_index+17],&ServerID,2);
++  
++  ServerID = ServerID >> 2;
++  ServerID &= 0x1F;
++  
++  return ServerID;
++  
++}
++
++static void rsmc_dtx_msg_proc(struct dtx_msg *msg)
++{
++  	if (strstr(msg->data, "$DTX") != NULL && is_pic_mode == 2 && is_sent_last == 1){
++          	is_sent_last = 0;
++          	printk(KERN_INFO"@law intercept $DTX");
++          	return;
++        }
++  
++        static int last_ndi = 0x08;
++        int new_ndi = 0;
++        int temp = 0;
++        int data_index = 0;
++
++	g_device_ctx.dtx_status = msg->status;
++  	if(is_pic_mode == 1)
++        	g_device_ctx.dtx_status = CMD_TX_CMD_ACK;
++        
++	req_cmd_ant_ctrl(msg->data);
++	printk(KERN_INFO"X801_DATA >> %s", msg->data);
++        current_Num = extractPhoneNum(msg->data);
++        current_ServerID = extractServerID(msg->data);
++        printk(KERN_INFO"current_Num = %lld", current_Num);
++        printk(KERN_INFO"current_ServerID = %d", current_ServerID);
++        data_index = findFourthOccurrence(msg->data,',');
++        
++  	// only in rich meida mode needs to revert ndi flag
++  	if(is_pic_mode != 0){
++          temp = hexCharToValue(msg->data[data_index+17]);
++          new_ndi = temp & 0x08;
++          if (new_ndi == last_ndi){
++            new_ndi = new_ndi ^ 0x08;
++          }
++          last_ndi = new_ndi;
++
++          msg->data[data_index+17] = ValueTohexChar(new_ndi | temp);
++        }
++        AddXorCheck(msg->data);
++        printk(KERN_INFO"new X801_DATA >> %s", msg->data);
++	rsmc_spi_write_x801(msg->data, strlen(msg->data));
++	rsmc_update_soc_tx_jiffies();
++}
++
++static void rsmc_device_msg_proc(struct msg_head *req)
++{
++	if (req == NULL)
++		return;
++	printk(KERN_INFO"%s: msg_type:%d", __func__, req->type);
++	switch (req->type) {
++	case CMD_DN_INIT_REQ:
++	case CMD_INTER_INIT_REQ:
++		rsmc_init_msg_proc((struct enable_msg *)req);
++		break;
++	case CMD_DN_ANY_REQ:
++		rsmc_any_msg_proc((struct any_msg *)req);
++		break;
++	case CMD_DN_DTX_REQ:
++		rsmc_dtx_msg_proc((struct dtx_msg *)req);
++		break;
++	case CMD_INTER_HB_TIMER_REQ:
++		if (g_device_ctx.is_chip_on)
++			rsmc_start_heartbeat_x801();
++		break;
++	case CMD_INTER_STOP_SPI_TIMER:
++		rsmc_stop_spi_recv_timer();
++		break;
++	case CMD_INTER_WAIT_STA_TIMEOUT:
++		rsmc_stop_wait_sta_timer();
++		break;
++	default:
++		break;
++	}
++}
++
++static int rsmc_driver_init(void)
++{
++	int rc;
++	struct smc_device *dev = kzalloc(sizeof(struct smc_device), GFP_KERNEL);
++
++	if (dev == NULL)
++		return -ENOMEM;
++	dev->ic_name = RSMC_IC_NAME;
++	dev->dev_node_name = RSMC_DEV_NODE_NAME;
++
++	rc = rsmc_register_dev_x801(dev);
++	if (rc) {
++		printk(KERN_ERR"%s: register fail", __func__);
++		goto err;
++	}
++	return rc;
++err:
++	kfree(dev);
++	dev = NULL;
++	return rc;
++}
++
++static void rsmc_driver_exit(void)
++{
++	struct smc_core_data *cd = smc_get_core_data_x801();
++	rsmc_unregister_dev_x801(cd->smc_dev);
++	if (g_rsmc_fw_ctx.fw_buffer != NULL)
++		vfree(g_rsmc_fw_ctx.fw_buffer);
++	g_rsmc_fw_ctx.fw_buffer = NULL;
++	printk(KERN_INFO"%s: called\n", __func__);
++};
++
++msg_process *rsmc_device_reg_x801(notify_event *fun)
++{
++	int count = 0;
++	int ret;
++	struct smc_core_data *cd = NULL;
++
++	printk(KERN_INFO"%s: enter", __func__);
++	rsmc_spi_init_x801();
++	cd = smc_get_core_data_x801();
++	while (cd == NULL && count < DEVICE_REG_TRY_MAX_COUNT) {
++		msleep(DEVICE_REG_SLEEP_INTERVAL);
++		count++;
++		cd = smc_get_core_data_x801();
++	}
++	printk(KERN_INFO"%s: count=%d, cd=%p", __func__, count, cd);
++
++	ret = rsmc_driver_init();
++	if (ret)
++		printk(KERN_ERR"%s: rsmc_driver_init fail, ret=%d", __func__, ret);
++	g_device_ctx.notifier = fun;
++	g_device_ctx.is_chip_on = false;
++	printk(KERN_INFO"%s: exit", __func__);
++	mutex_init(&g_device_ctx.access_mutex);
++	atomic_set(&g_rsmc_spi_ctx.spi_irq, 0);
++	return rsmc_device_msg_proc;
++}
++
++void rsmc_device_unreg_x801(int reason)
++{
++	mutex_destroy(&g_device_ctx.access_mutex);
++	rsmc_spi_exit_x801();
++	rsmc_driver_exit();
++}
++MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
++
+diff --git a/drivers/rsmc/x801/rsmc_device_x801.h b/drivers/rsmc/x801/rsmc_device_x801.h
+new file mode 100644
+index 0000000..33d9737
+--- /dev/null
++++ b/drivers/rsmc/x801/rsmc_device_x801.h
+@@ -0,0 +1,105 @@
++#ifndef RSMC_DEVICE_X801_H
++#define RSMC_DEVICE_X801_H
++
++#include <linux/mutex.h>
++#include <linux/semaphore.h>
++
++#include "rsmc_msg_loop_x801.h"
++
++#define RSMC_IC_NAME "rsmc"
++#define RSMC_DEV_NODE_NAME "rsmc-x801"
++#define RSMC_SYNC_HEAD_LEN 40
++#define RSMC_DATA_MAX_LEN 1024
++#define RSMC_REG_NUM 20
++#define RSMC_RF_NUM 20
++#define RSMC_MAX_BIN_LEN 400
++#define RSMC_MAX_BIN_LEN 400
++
++enum RSMC_ANT_STATUS {
++	RSMC_RNSS_RX = 0,
++	RSMC_RDSS_RX = 1,
++	RSMC_RDSS_TX = 2,
++};
++
++enum RSMC_TRK_STATUS {
++	RSMC_TRK_TX = 0,
++	RSMC_TRK_AGAIN = 1,
++	RSMC_CAP_AGAIN = 2,
++};
++
++enum RSMC_DTX_STATUS {
++	RSMC_RDSS_RX_AFTER_DTX = 0,
++	RSMC_RNSS_RX_AFTER_DTX = 1,
++	RSMC_HOLD_TX_AFTER_DTX = 2,
++};
++
++enum RSMC_SOC_CMD_RESULT {
++	CMD_SUCC = 0,
++	CMD_FAIL = 1,
++	CMD_FAIL_FORMAT_ERR = 1,
++	CMD_FAIL_CRC_ERR = 2,
++	CMD_TX_CMD_ACK = 3,
++	CMD_TX_FAIL_FIFO_FULL = 4,
++	CMD_TX_FAIL_FIFO_EMPTY = 5,
++	CMD_TX_FAIL_OTHER = 6
++};
++
++enum RSMC_RX_FREQ {
++	RX_FREQ_L1CA = 0,
++	RX_FREQ_B1I = 1,
++	RX_FREQ_S2C = 2
++};
++
++struct enable_msg {
++	struct msg_head head;
++	u32 status;
++	u32 file_len;
++	u32 data_block_len;
++	u32 data_block_idx;
++};
++
++enum RSMC_ENABLE_CAUSE {
++	EN_SUCC = 0,
++	EN_FAIL_FW_TRANS_FAIL,
++	EN_FAIL_PLL_CFG,
++	EN_FAIL_NOT_RECV_HT,
++	EN_FAIL_HANDSHAKE_FAIL,
++	EN_FAIL_FW_CRC_FAIL,
++	EN_FAIL_NO_STA,
++	EN_FAIL_NO_WMS,
++	EN_FAIL_NO_WMS_ACK,
++	EN_FAIL_NO_CFG,
++	EN_FAIL_NO_CFG_ACK,
++	EN_FAIL_OTHER = 0xFF
++};
++
++struct enable_cnf_msg {
++	struct msg_head head;
++	s32 result;
++	u32 type; // 1: success 0: failure
++	u32 cause;
++};
++
++struct any_msg {
++	struct msg_head head;
++	char data[RSMC_MAX_BIN_LEN];
++};
++
++struct dtx_msg {
++	struct msg_head head;
++	u32 status;
++	char data[RSMC_MAX_BIN_LEN];
++};
++
++msg_process *rsmc_device_reg_x801(notify_event *fun);
++void rsmc_device_unreg_x801(int reason);
++void send_msg_to_ctrl_x801(struct msg_head *msg);
++void rsmc_spi_recv_proc(void);
++u32 get_spi_status(void);
++void set_spi_status(u32 spi_status);
++void up_spi_sema(void);
++void rsmc_start_spi_recv_timer(void);
++bool get_chip_on_status(void);
++
++#endif /* RSMC_DEVICE_H */
++
+diff --git a/drivers/rsmc/x801/rsmc_msg_loop_x801.c b/drivers/rsmc/x801/rsmc_msg_loop_x801.c
+new file mode 100644
+index 0000000..da73d55
+--- /dev/null
++++ b/drivers/rsmc/x801/rsmc_msg_loop_x801.c
+@@ -0,0 +1,974 @@
++//#include <securec.h>
++
++//#include <cetc_platform/log/cetc_log.h>
++#include "rsmc_stdlib_s.h"
++#include <linux/errno.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/kthread.h>
++#include <linux/list.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/netlink.h>
++#include <linux/of.h>
++#include <linux/printk.h>
++#include <linux/semaphore.h>
++#include <linux/skbuff.h>
++#include <linux/time.h>
++#include <linux/timer.h>
++#include <net/sock.h>
++#include <net/netlink.h>
++#include <uapi/linux/netlink.h>
++#include <linux/genetlink.h>
++#include <net/genetlink.h>
++
++#include "../module_type.h"
++#include "rsmc_msg_loop_x801.h"
++#include "rsmc_spi_x801.h"
++#include "rsmc_device_x801.h"
++
++#ifdef CETCLOG_TAG
++#undef CETCLOG_TAG
++#endif
++#define CETCLOG_TAG RSMC_MSG_LOOP
++
++MODULE_LICENSE("GPL");
++
++int rsmc_netlink_recv(struct sk_buff *__skb, struct genl_info *info);
++
++enum channel_status {
++	NETLINK_MSG_LOOP_EXIT = 0,
++	NETLINK_MSG_LOOP_INIT,
++};
++
++#ifdef NETLINK_RSMC
++#undef NETLINK_RSMC
++#endif
++#define NETLINK_RSMC 43
++
++#define RSMC_HEART_BEAT_TIMEOUT msecs_to_jiffies(5000)
++#define RSMC_SOC_HEART_BEAT_TIMEOUT msecs_to_jiffies(5000)
++#define RSMC_SOC_SEND_HEART_INTERVAL msecs_to_jiffies(2000)
++#define MAX_BIN_LEN 100
++
++#define DTS_NODE_CETC_RSMC "xiaomi_rsmc"
++#define DTS_PROP_RSMC_ENABLE "rsmc_enable"
++
++static DEFINE_MUTEX(g_recv_mtx);
++static DEFINE_MUTEX(g_send_mtx);
++
++/* module IDs defined for each module */
++enum install_model {
++	RSMC_DEVICE = 0,
++	MODEL_NUM,
++};
++
++#define MAX_NOR_MSG_LEN 100
++#define MAX_FST_MSG_LEN 50
++#define MAX_SPI_TRANS_MSG_LEN 50
++
++/* The context of the message handle */
++struct handle_ctx {
++	/* Netlink socket fd */
++	struct sock *nlfd;
++
++	/* Save user space progress pid when user space netlink registering. */
++	unsigned int native_pid;
++
++	/* Tasks for send messages. */
++	struct task_struct *up_task;
++
++	/* Tasks for receive messages. */
++	struct task_struct *dn_task;
++
++	/* Channel status */
++	int chan_state;
++
++	/* Semaphore of the message sent */
++	struct semaphore up_sema;
++
++	spinlock_t up_lock;
++
++	struct semaphore dn_inter_sema;
++
++	spinlock_t dn_inter_lock;
++
++	spinlock_t dn_spi_lock;
++
++	/* Message processing callback functions */
++	msg_process *mod_cb[MODEL_NUM];
++
++	struct timer_list heartbeat_timer;
++
++	volatile unsigned long native_jiffies;
++
++	volatile unsigned long soc_rx_jiffies;
++
++	volatile unsigned long soc_tx_jiffies;
++
++	volatile bool heartbeat_running;
++
++	volatile struct list_head *dn_inter_list[MAX_NOR_MSG_LEN + 4]; // add buffer 4
++
++	volatile int dn_inter_end;
++
++	volatile int dn_inter_start;
++
++	/* Message send to x801 */
++	volatile struct list_head *dn_spi_list[MAX_NOR_MSG_LEN + 4]; // add buffer 4
++
++	volatile int dn_spi_end;
++
++	volatile int dn_spi_start;
++
++	volatile struct list_head *up_list[MAX_NOR_MSG_LEN + 4]; // add buffer 4
++
++	volatile int up_end;
++
++	volatile int up_start;
++};
++
++static struct handle_ctx g_nl_ctx = {0};
++
++/* mesage map entry index */
++enum map_index {
++	MAP_KEY_INDEX = 0,
++	MAP_VALUE_INDEX,
++	MAP_ENTITY_NUM,
++};
++
++struct model_map {
++	enum install_model model;
++	model_reg *reg;
++	model_unreg *unreg;
++};
++
++const static struct model_map module_init_map[MODEL_NUM] = {
++	{RSMC_DEVICE, rsmc_device_reg_x801, rsmc_device_unreg_x801},
++};
++
++/* Message mapping table for external modules */
++const static u16 cmd_module_map[][MAP_ENTITY_NUM] = {
++	{CMD_DN_INIT_REQ, RSMC_DEVICE},
++	{CMD_DN_ANY_REQ, RSMC_DEVICE},
++	{CMD_DN_DTX_REQ, RSMC_DEVICE},
++	{CMD_INTER_INIT_REQ, RSMC_DEVICE},
++	{CMD_INTER_HB_TIMER_REQ, RSMC_DEVICE},
++	{CMD_INTER_START_SPI_TIMER, RSMC_DEVICE},
++	{CMD_INTER_STOP_SPI_TIMER, RSMC_DEVICE},
++	{CMD_INTER_WAIT_STA_TIMEOUT, RSMC_DEVICE},
++};
++
++struct genl_ops rsmc_genl_ops = {
++	.cmd = 1, //generic netlink对应command
++	.flags = 0,
++	.doit = rsmc_netlink_recv,
++	.dumpit = NULL,
++};
++
++static struct genl_family rsmc_genl_family = {
++	.id = 0, //指定由系统分配id
++	.hdrsize = 0,
++	.name = "rsmcgenl", //指定family name
++	.version = 1,
++	.maxattr = 4, //指定attibute最大数量
++	.ops = &rsmc_genl_ops,
++	.n_ops = 1,
++        .resv_start_op = 2
++};
++
++u32 get_rsmc_spi_status(void)
++{
++	u32 status = get_spi_status();
++	return status;
++}
++
++void rsmc_nl_up_msg_notify(struct msg_head *msg)
++{
++	struct msg_entity *p = NULL;
++	u32 msg_len;
++	int msg_idx, ret;
++
++	if (msg == NULL)
++		return;
++	printk(KERN_INFO"%s: enter, type:%d,module:%d,len:%d",
++			__func__, msg->type, msg->module, msg->len);
++	if (g_nl_ctx.chan_state != NETLINK_MSG_LOOP_INIT) {
++		printk(KERN_ERR"%s: module not inited", __func__);
++		return;
++	}
++	msg_len = sizeof(struct list_head) + msg->len;
++	p = kmalloc(msg_len, GFP_ATOMIC);
++	if (p == NULL) {
++		printk(KERN_ERR"%s: kmalloc failed", __func__);
++		return;
++	}
++	ret = memcpy_s(&p->msg, msg_len, msg, msg->len);
++	if (ret != EOK) {
++		printk(KERN_ERR"%s: memcpy_s fail", __func__);
++		return;
++	}
++	spin_lock_bh(&g_nl_ctx.up_lock);
++	msg_idx = g_nl_ctx.up_end;
++	if (msg_idx >= MAX_NOR_MSG_LEN || msg_idx < 0) {
++		spin_unlock_bh(&g_nl_ctx.up_lock);
++		printk(KERN_ERR"%s: idx err", __func__);
++		return;
++	}
++	if ((g_nl_ctx.up_start + MAX_NOR_MSG_LEN - msg_idx) % MAX_NOR_MSG_LEN == 1) {
++		spin_unlock_bh(&g_nl_ctx.up_lock);
++		printk(KERN_ERR"%s: msg overlap", __func__);
++		return;
++	}
++	g_nl_ctx.up_list[msg_idx] = (struct list_head *)p;
++	msg_idx = (msg_idx + 1) % MAX_NOR_MSG_LEN;
++	g_nl_ctx.up_end = msg_idx;
++	barrier();
++	if (g_nl_ctx.up_end != msg_idx)
++		printk(KERN_ERR"%s: idx not new", __func__);
++	spin_unlock_bh(&g_nl_ctx.up_lock);
++
++	up(&g_nl_ctx.up_sema);
++
++	printk(KERN_INFO"%s: exit", __func__);
++}
++
++void rsmc_nl_dn_msg_notify_spi(struct msg_head *msg)
++{
++	struct msg_entity *p = NULL;
++	u32 msg_len;
++	int msg_idx;
++	int ret;
++
++	if (msg == NULL)
++		return;
++	printk(KERN_INFO"%s: enter, type:%d,module:%d,len:%d",
++		__func__, msg->type, msg->module, msg->len);
++	if (g_nl_ctx.chan_state != NETLINK_MSG_LOOP_INIT) {
++		printk(KERN_ERR"%s: module not inited", __func__);
++		return;
++	}
++	msg_len = sizeof(struct list_head) + msg->len;
++	p = kmalloc(msg_len, GFP_ATOMIC);
++	if (p == NULL) {
++		printk(KERN_ERR"%s: kmalloc failed", __func__);
++		return;
++	}
++	ret = memcpy_s(&p->msg, msg_len, msg, msg->len);
++	if (ret != EOK)
++		return;
++
++	spin_lock(&g_nl_ctx.dn_spi_lock);
++	msg_idx = g_nl_ctx.dn_spi_end;
++	if (msg_idx >= MAX_NOR_MSG_LEN || msg_idx < 0) {
++		spin_unlock(&g_nl_ctx.dn_spi_lock);
++		printk(KERN_ERR"%s: idx err", __func__);
++		return;
++	}
++	if ((g_nl_ctx.dn_spi_start + MAX_NOR_MSG_LEN - msg_idx) % MAX_NOR_MSG_LEN == 1) {
++		rsmc_clear_dn_spi_msg_list();
++		spin_unlock(&g_nl_ctx.dn_spi_lock);
++		printk(KERN_ERR"%s: msg overlap", __func__);
++		return;
++	}
++	g_nl_ctx.dn_spi_list[msg_idx] = (struct list_head *)p;
++	msg_idx = (msg_idx + 1) % MAX_NOR_MSG_LEN;
++	g_nl_ctx.dn_spi_end = msg_idx;
++	barrier();
++	if (g_nl_ctx.dn_spi_end != msg_idx)
++		printk(KERN_ERR"%s: idx not new", __func__);
++	spin_unlock(&g_nl_ctx.dn_spi_lock);
++	up_spi_sema();
++
++	printk(KERN_INFO"%s: exit", __func__);
++}
++
++void rsmc_nl_dn_msg_notify_inter(struct msg_head *msg)
++{
++	struct msg_entity *p = NULL;
++	u32 msg_len;
++	int msg_idx;
++	int ret;
++
++	if (msg == NULL)
++		return;
++	printk(KERN_INFO"%s: enter, type:%d,module:%d,len:%d",
++		__func__, msg->type, msg->module, msg->len);
++	if (g_nl_ctx.chan_state != NETLINK_MSG_LOOP_INIT) {
++		printk(KERN_ERR"%s: module not inited", __func__);
++		return;
++	}
++	msg_len = sizeof(struct list_head) + msg->len;
++	p = kmalloc(msg_len, GFP_ATOMIC);
++	if (p == NULL) {
++		printk(KERN_ERR"%s: kmalloc failed", __func__);
++		return;
++	}
++	ret = memcpy_s(&p->msg, msg_len, msg, msg->len);
++	if (ret != EOK)
++		return;
++
++	spin_lock(&g_nl_ctx.dn_inter_lock);
++	msg_idx = g_nl_ctx.dn_inter_end;
++	if (msg_idx >= MAX_NOR_MSG_LEN || msg_idx < 0) {
++		spin_unlock(&g_nl_ctx.dn_inter_lock);
++		printk(KERN_ERR"%s: idx err", __func__);
++		return;
++	}
++	if ((g_nl_ctx.dn_inter_start + MAX_NOR_MSG_LEN - msg_idx) % MAX_NOR_MSG_LEN == 1) {
++		rsmc_clear_dn_inter_msg_list();
++		spin_unlock(&g_nl_ctx.dn_inter_lock);
++		printk(KERN_ERR"%s: msg overlap", __func__);
++		return;
++	}
++	g_nl_ctx.dn_inter_list[msg_idx] = (struct list_head *)p;
++	msg_idx = (msg_idx + 1) % MAX_NOR_MSG_LEN;
++	g_nl_ctx.dn_inter_end = msg_idx;
++	barrier();
++	if (g_nl_ctx.dn_inter_end != msg_idx)
++		printk(KERN_ERR"%s: idx not new", __func__);
++	spin_unlock(&g_nl_ctx.dn_inter_lock);
++	up(&g_nl_ctx.dn_inter_sema);
++
++	printk(KERN_INFO"%s: exit", __func__);
++}
++
++void rsmc_nl_dn_msg_notify_inter_nonblock(struct msg_head *msg)
++{
++	struct msg_entity *p = NULL;
++	u32 msg_len;
++	int msg_idx;
++	int ret;
++
++	if (msg == NULL)
++		return;
++	printk(KERN_INFO"%s: enter, type:%d,module:%d,len:%d",
++		__func__, msg->type, msg->module, msg->len);
++	if (g_nl_ctx.chan_state != NETLINK_MSG_LOOP_INIT) {
++		printk(KERN_ERR"%s: module not inited", __func__);
++		return;
++	}
++	msg_len = sizeof(struct list_head) + msg->len;
++	p = kmalloc(msg_len, GFP_ATOMIC);
++	if (p == NULL) {
++		printk(KERN_ERR"%s: kmalloc failed", __func__);
++		return;
++	}
++	ret = memcpy_s(&p->msg, msg_len, msg, msg->len);
++	if (ret != EOK)
++		return;
++
++	msg_idx = g_nl_ctx.dn_inter_end;
++	if (msg_idx >= MAX_NOR_MSG_LEN || msg_idx < 0) {
++		printk(KERN_ERR"%s: idx err", __func__);
++		return;
++	}
++	if ((g_nl_ctx.dn_inter_start + MAX_NOR_MSG_LEN - msg_idx) % MAX_NOR_MSG_LEN == 1) {
++		rsmc_clear_dn_inter_msg_list();
++		printk(KERN_ERR"%s: msg overlap", __func__);
++		return;
++	}
++	g_nl_ctx.dn_inter_list[msg_idx] = (struct list_head *)p;
++	msg_idx = (msg_idx + 1) % MAX_NOR_MSG_LEN;
++	g_nl_ctx.dn_inter_end = msg_idx;
++	barrier();
++	if (g_nl_ctx.dn_inter_end != msg_idx)
++		printk(KERN_ERR"%s: idx not new", __func__);
++	up(&g_nl_ctx.dn_inter_sema);
++
++	printk(KERN_INFO"%s: exit", __func__);
++}
++
++void rsmc_nl_dn_msg_dipatch(struct msg_head *msg)
++{
++	if (msg == NULL) {
++		printk(KERN_ERR"%s: nl msg null", __func__);
++		return;
++	}
++	if ((msg->type == CMD_DN_ANY_REQ) || (msg->type == CMD_DN_DTX_REQ))
++		rsmc_nl_dn_msg_notify_spi(msg);
++	else
++		rsmc_nl_dn_msg_notify_inter(msg);
++}
++
++void rsmc_clear_dn_inter_msg_list(void)
++{
++	int ret, i;
++	for (i = 0; i < MAX_NOR_MSG_LEN; i++) {
++		struct msg_entity *msg = (struct msg_entity *)g_nl_ctx.dn_inter_list[i];
++		if (msg != NULL)
++			kfree(msg);
++	}
++	ret = memset_s(g_nl_ctx.dn_inter_list, sizeof(struct list_head *) * (MAX_NOR_MSG_LEN + 4),
++		0, sizeof(struct list_head *) * MAX_NOR_MSG_LEN);
++	if (ret != EOK)
++		printk(KERN_ERR"%s: dn_list memset_s fail", __func__);
++	g_nl_ctx.dn_inter_start = 0;
++	g_nl_ctx.dn_inter_end = 0;
++}
++
++void rsmc_clear_dn_spi_msg_list(void)
++{
++	int ret, i;
++	for (i = 0; i < MAX_NOR_MSG_LEN; i++) {
++		struct msg_entity *spi_msg = (struct msg_entity *)g_nl_ctx.dn_spi_list[i];
++		if (spi_msg != NULL)
++			kfree(spi_msg);
++	}
++	ret = memset_s(g_nl_ctx.dn_spi_list, sizeof(struct list_head *) * (MAX_NOR_MSG_LEN + 4),
++		0, sizeof(struct list_head *) * MAX_NOR_MSG_LEN);
++	if (ret != EOK)
++		printk(KERN_ERR"%s: dn_spi_list memset_s fail", __func__);
++	g_nl_ctx.dn_spi_start = 0;
++	g_nl_ctx.dn_spi_end = 0;
++}
++
++void rsmc_process_cmd_x801(struct msg_head *cmd)
++{
++	int i;
++
++	if (cmd == NULL)
++		return;
++	printk(KERN_INFO"%s: enter, type:%d,module:%d",
++		__func__, cmd->type, cmd->module);
++
++	if (cmd->module != MODULE_TYPE_KNL) {
++		printk(KERN_ERR"%s: module not kernel %d", __func__, cmd->module);
++		return;
++	}
++	for (i = 0; i < sizeof(cmd_module_map) / (sizeof(u16) * MAP_ENTITY_NUM); i++) {
++		if (cmd_module_map[i][MAP_KEY_INDEX] != cmd->type)
++			continue;
++		if (g_nl_ctx.mod_cb[cmd_module_map[i][MAP_VALUE_INDEX]] == NULL)
++			break;
++		g_nl_ctx.mod_cb[cmd_module_map[i][MAP_VALUE_INDEX]](cmd);
++		break;
++	}
++
++	printk(KERN_INFO"%s: exit", __func__);
++}
++
++static char get_crc(char *data, int len)
++{
++	int i;
++	char crc = 0;
++	for (i = 0; i < len; i++)
++		crc ^= data[i];
++	return crc;
++}
++
++static void send_heartbeat_to_chip(void)
++{
++	char cmd[MAX_BIN_LEN] = {0};
++	struct any_msg hrt_msg = {0};
++	int cmd_len, len;
++
++	printk(KERN_INFO"%s: enter", __func__);
++	hrt_msg.head.type = CMD_DN_ANY_REQ;
++	hrt_msg.head.module = MODULE_TYPE_KNL;
++	hrt_msg.head.len = sizeof(struct any_msg);
++	cmd_len =sprintf(cmd, "HRT,%u", jiffies_to_msecs(jiffies));
++	len = sprintf(hrt_msg.data, "$%s*%.2x\r\n", cmd, get_crc(cmd, cmd_len));
++	if (len <= 0) {
++		printk(KERN_INFO"%s: sprintf fail", __func__);
++		return;
++	}
++	rsmc_nl_dn_msg_notify_spi((struct msg_head *)&hrt_msg);
++}
++
++void send_up_soc_err(void)
++{
++	struct any_msg up_msg = {0};
++	up_msg.head.type = CMD_UP_SOC_ERR_IND;
++	up_msg.head.module = MODULE_TYPE_CTRL;
++	up_msg.head.len = sizeof(struct any_msg);
++	printk(KERN_INFO"%s: data len: %lu,data: %s", __func__, strlen(up_msg.data), up_msg.data);
++	send_msg_to_ctrl_x801((struct msg_head *)&up_msg);
++}
++
++static void rsmc_heartbeat_process(void)
++{
++	printk(KERN_INFO"%s: heartbeat", __func__);
++	g_nl_ctx.native_jiffies = (unsigned long)jiffies;
++}
++
++static void rsmc_heartbeat_callback(struct timer_list *t)
++{
++	if (!g_nl_ctx.heartbeat_running)
++		return;
++	if (jiffies - g_nl_ctx.native_jiffies > RSMC_HEART_BEAT_TIMEOUT) {
++		struct enable_msg msg = {0};
++		msg.head.type = CMD_INTER_INIT_REQ;
++		msg.head.module = MODULE_TYPE_KNL;
++		msg.head.len = sizeof(struct enable_msg);
++		msg.status = 0;
++		printk(KERN_INFO"%s: native heartbeat lost disable device", __func__);
++		rsmc_clear_dn_inter_msg_list();
++		rsmc_clear_dn_spi_msg_list();
++		rsmc_nl_dn_msg_notify_inter_nonblock((struct msg_head *)&msg);
++	} else if (jiffies - g_nl_ctx.soc_rx_jiffies > RSMC_SOC_HEART_BEAT_TIMEOUT) {
++		printk(KERN_INFO"%s: x801 heartbeat lost report soc err", __func__);
++		send_up_soc_err();
++	} else {
++		struct msg_head msg = {0};
++		msg.type = CMD_INTER_HB_TIMER_REQ;
++		msg.module = MODULE_TYPE_KNL;
++		msg.len = sizeof(struct msg_head);
++		rsmc_nl_dn_msg_notify_inter_nonblock((struct msg_head *)&msg);
++	}
++}
++
++void rsmc_start_heartbeat_x801(void)
++{
++	if (g_nl_ctx.heartbeat_running) {
++		del_timer_sync(&g_nl_ctx.heartbeat_timer);
++	} else {
++		g_nl_ctx.heartbeat_running = true;
++		rsmc_heartbeat_process();
++	}
++	timer_setup(&g_nl_ctx.heartbeat_timer,
++		rsmc_heartbeat_callback,
++		TIMER_IRQSAFE);
++	g_nl_ctx.heartbeat_timer.expires = jiffies + HZ;
++	add_timer(&g_nl_ctx.heartbeat_timer);
++	printk(KERN_INFO"%s", __func__);
++	if (jiffies - g_nl_ctx.soc_tx_jiffies > RSMC_SOC_SEND_HEART_INTERVAL)
++		send_heartbeat_to_chip();
++}
++
++void rsmc_stop_heartbeat_x801(void)
++{
++	if (g_nl_ctx.heartbeat_running) {
++		del_timer_sync(&g_nl_ctx.heartbeat_timer);
++		g_nl_ctx.heartbeat_running = false;
++	}
++	printk(KERN_INFO"%s", __func__);
++}
++
++void rsmc_update_soc_rx_jiffies(void)
++{
++	printk(KERN_INFO"%s", __func__);
++	g_nl_ctx.soc_rx_jiffies = (unsigned long)jiffies;
++}
++
++void rsmc_update_soc_tx_jiffies(void)
++{
++	printk(KERN_INFO"%s", __func__);
++	g_nl_ctx.soc_tx_jiffies = (unsigned long)jiffies;
++}
++
++int rsmc_netlink_recv(struct sk_buff *__skb, struct genl_info *info)
++{
++	struct nlmsghdr *nlh = NULL;
++	struct sk_buff *skb = NULL;
++        struct genlmsghdr *genlhdr = NULL;
++        struct nlattr *nlattr = NULL;
++
++	if (g_nl_ctx.chan_state != NETLINK_MSG_LOOP_INIT) {
++		printk(KERN_ERR"%s: module not inited", __func__);
++		return 0;
++	}
++	if (__skb == NULL) {
++		printk(KERN_ERR"%s: __skb null", __func__);
++		return 0;
++	}
++	skb = skb_get(__skb);
++	if (skb == NULL) {
++		printk(KERN_ERR"%s: skb null", __func__);
++		return 0;
++	}
++	mutex_lock(&g_recv_mtx);
++	if (skb->len < NLMSG_HDRLEN) {
++		printk(KERN_ERR"%s: skb len error", __func__);
++		goto skb_free;
++	}
++	nlh = nlmsg_hdr(skb);
++        printk(KERN_INFO"%s: nlh.nlmsg_len = %d,nlh.nlmsg_type = %d,nlh.nlmsg_flags = %d,nlh.nlmsg_seq = %d,nlh.nlmsg_pid = %d", __func__,nlh->nlmsg_len,nlh->nlmsg_type,nlh->nlmsg_flags,nlh->nlmsg_seq,nlh->nlmsg_pid);
++	if (nlh == NULL) {
++		printk(KERN_ERR"%s: nlh = NULL", __func__);
++		goto skb_free;
++	}
++	if ((nlh->nlmsg_len < sizeof(struct nlmsghdr)) ||
++		(skb->len < nlh->nlmsg_len)) {
++		printk(KERN_ERR"%s: nlmsg len error", __func__);
++		goto skb_free;
++	}
++        genlhdr=nlmsg_data(nlh);
++        printk(KERN_INFO"%s: genlhdr.cmd = %d,genlhdr.version = %d,genlhdr.reserved = %d", __func__,genlhdr->cmd,genlhdr->version,genlhdr->reserved);
++  	//20 is the size of nlmsghdr structure
++        if(nlh->nlmsg_len > 20){
++  		nlattr=genlmsg_data(genlhdr);
++        	printk(KERN_INFO"%s: nlattr.nla_len = %d,nlattr.nla_type = %d", __func__,nlattr->nla_len,nlattr->nla_type);
++        }
++  	if(nlh->nlmsg_len <= 20){
++          g_nl_ctx.native_pid = nlh->nlmsg_pid;
++          printk(KERN_INFO"@law!! 2!");
++        }
++  	else{
++          switch (nlattr->nla_type) {
++          //switch(nlh->nlmsg_type) {
++          case NL_MSG_REG:
++                  g_nl_ctx.native_pid = nlh->nlmsg_pid;
++                  break;
++          case NL_MSG_HEARTBEAT:
++                  rsmc_heartbeat_process();
++                  break;
++          case NL_MSG_REQ:
++                  //rsmc_nl_dn_msg_dipatch((struct msg_head *)NLMSG_DATA(nlh));
++                  //rsmc_nl_dn_msg_dipatch((struct msg_head *)genlhdr);
++                  rsmc_nl_dn_msg_dipatch((struct msg_head *)nla_data(nlattr));
++                  break;
++          default:
++                  break;
++          }
++	}
++skb_free:
++	kfree_skb(skb);
++	mutex_unlock(&g_recv_mtx);
++	return 0;
++}
++
++static struct msg_entity *rsmc_nl_dn_get_inter_msg(void)
++{
++	struct msg_entity *msg = NULL;
++	int idx;
++
++	spin_lock_bh(&g_nl_ctx.dn_inter_lock);
++	if (g_nl_ctx.dn_inter_end == g_nl_ctx.dn_inter_start) {
++		spin_unlock_bh(&g_nl_ctx.dn_inter_lock);
++		return NULL;
++	}
++	idx = g_nl_ctx.dn_inter_start;
++	if (idx >= MAX_NOR_MSG_LEN || idx < 0) {
++		spin_unlock_bh(&g_nl_ctx.dn_inter_lock);
++		printk(KERN_ERR"%s: idx error", __func__);
++		return NULL;
++	}
++	if (g_nl_ctx.dn_inter_list[idx] == NULL) {
++		printk(KERN_ERR"%s: list is null", __func__);
++		msg = NULL;
++	} else {
++		msg = (struct msg_entity *)g_nl_ctx.dn_inter_list[idx];
++		g_nl_ctx.dn_inter_list[idx] = NULL;
++	}
++	g_nl_ctx.dn_inter_start = (idx + 1) % MAX_NOR_MSG_LEN;
++	spin_unlock_bh(&g_nl_ctx.dn_inter_lock);
++	if (msg != NULL)
++		printk(KERN_INFO"%s: msg id=%d", __func__, msg->msg.type);
++	return msg;
++}
++
++struct msg_entity *rsmc_nl_dn_get_spi_msg(void)
++{
++	struct msg_entity *msg = NULL;
++	int idx;
++
++	spin_lock_bh(&g_nl_ctx.dn_spi_lock);
++	if (g_nl_ctx.dn_spi_end == g_nl_ctx.dn_spi_start) {
++		spin_unlock_bh(&g_nl_ctx.dn_spi_lock);
++		return NULL;
++	}
++	idx = g_nl_ctx.dn_spi_start;
++	if (idx >= MAX_NOR_MSG_LEN || idx < 0) {
++		spin_unlock_bh(&g_nl_ctx.dn_spi_lock);
++		printk(KERN_ERR"%s: idx error", __func__);
++		return NULL;
++	}
++	if (g_nl_ctx.dn_spi_list[idx] == NULL) {
++		printk(KERN_ERR"%s: list is null", __func__);
++		msg = NULL;
++	} else {
++		msg = (struct msg_entity *)g_nl_ctx.dn_spi_list[idx];
++		g_nl_ctx.dn_spi_list[idx] = NULL;
++	}
++	g_nl_ctx.dn_spi_start = (idx + 1) % MAX_NOR_MSG_LEN;
++	spin_unlock_bh(&g_nl_ctx.dn_spi_lock);
++	if (msg != NULL)
++		printk(KERN_INFO"%s: msg id=%d", __func__, msg->msg.type);
++	return msg;
++}
++
++static struct msg_entity *rsmc_nl_up_get_msg(void)
++{
++	struct msg_entity *msg = NULL;
++	int idx;
++
++	spin_lock_bh(&g_nl_ctx.up_lock);
++	if (g_nl_ctx.up_end == g_nl_ctx.up_start) {
++		spin_unlock_bh(&g_nl_ctx.up_lock);
++		return NULL;
++	}
++	idx = g_nl_ctx.up_start;
++	if (idx >= MAX_NOR_MSG_LEN || idx < 0) {
++		spin_unlock_bh(&g_nl_ctx.up_lock);
++		printk(KERN_ERR"%s: idx error", __func__);
++		return NULL;
++	}
++	if (g_nl_ctx.up_list[idx] == NULL) {
++		printk(KERN_ERR"%s: list is null", __func__);
++		msg = NULL;
++	} else {
++		msg = (struct msg_entity *)g_nl_ctx.up_list[idx];
++		g_nl_ctx.up_list[idx] = NULL;
++	}
++	g_nl_ctx.up_start = (idx + 1) % MAX_NOR_MSG_LEN;
++	spin_unlock_bh(&g_nl_ctx.up_lock);
++	if (msg != NULL)
++		printk(KERN_INFO"%s: msg id=%d", __func__, msg->msg.type);
++	return msg;
++}
++
++/* send a message to user space */
++int rsmc_nl_up_notify_event_x801(struct msg_head *msg)
++{
++	int ret;
++	struct sk_buff *skb = NULL;
++        //struct nlmsghdr *nlh = NULL;
++        //void *pdata = NULL;
++        void *hdr = NULL;
++
++	if (msg == NULL)
++		return -1;
++
++	mutex_lock(&g_send_mtx);
++	if (!g_nl_ctx.native_pid) {// || (g_nl_ctx.nlfd == NULL)
++		printk(KERN_ERR"%s: err pid = %d\n",
++			__func__, g_nl_ctx.native_pid);
++		ret = -1;
++		goto nty_end;
++	}
++
++	//skb = nlmsg_new(msg->len, GFP_ATOMIC);
++        skb = genlmsg_new(msg->len, GFP_ATOMIC);
++	if (skb == NULL) {
++		printk(KERN_ERR"%s: alloc skb fail\n", __func__);
++		ret = -1;
++		goto nty_end;
++	}
++  
++        hdr = genlmsg_put(skb, 0, 0, &rsmc_genl_family, 0, 1);
++
++	/*nlh = nlmsg_put(skb, 0, 0, msg->type, msg->len, 0);
++	if (nlh == NULL) {
++		kfree_skb(skb);
++		skb = NULL;
++		ret = -1;
++		goto nty_end;
++	}*/
++  
++        nla_put(skb,msg->type,msg->len,msg);
++	/*pdata = nlmsg_data(nlh);
++	ret = memcpy_s(pdata, msg->len, msg, msg->len);
++	if (ret != EOK) {
++		kfree_skb(skb);
++		skb = NULL;
++		ret = -1;
++		goto nty_end;
++	}*/
++        genlmsg_end(skb,hdr);
++
++	/* skb will be freed in netlink_unicast */
++        ret = genlmsg_unicast(&init_net,skb,g_nl_ctx.native_pid);
++  
++	//ret = netlink_unicast(g_nl_ctx.nlfd, skb,
++	//	g_nl_ctx.native_pid, MSG_DONTWAIT);
++
++nty_end:
++	mutex_unlock(&g_send_mtx);
++	return ret;
++}
++
++int rsmc_up_msg_thread(void *data)
++{
++	struct msg_entity *msg = NULL;
++
++	printk(KERN_INFO"%s: enter", __func__);
++
++	while (!kthread_should_stop()) {
++		down(&g_nl_ctx.up_sema);
++		if (g_nl_ctx.native_pid == 0)
++			continue;
++		msg = rsmc_nl_up_get_msg();
++		while (msg != NULL) {
++			rsmc_nl_up_notify_event_x801(&msg->msg);
++			kfree(msg);
++			msg = rsmc_nl_up_get_msg();
++		}
++	}
++	return 0;
++}
++
++int rsmc_dn_msg_thread(void *data)
++{
++	struct msg_entity *msg = NULL;
++	printk(KERN_INFO"%s: enter", __func__);
++	while (!kthread_should_stop()) {
++		down(&g_nl_ctx.dn_inter_sema);
++		if (g_nl_ctx.native_pid == 0)
++			continue;
++		msg = rsmc_nl_dn_get_inter_msg();
++		while (msg != NULL) {
++			rsmc_process_cmd_x801(&msg->msg);
++			kfree(msg);
++			msg = rsmc_nl_dn_get_inter_msg();
++		}
++	}
++	return 0;
++}
++
++/* netlink init function */
++int rsmc_netlink_init(void)
++{
++	struct sched_param param;
++	/*struct netlink_kernel_cfg nb_nl_cfg = {
++		.input = rsmc_netlink_recv,
++	};
++
++	g_nl_ctx.nlfd = netlink_kernel_create(&init_net,
++		NETLINK_RSMC, &nb_nl_cfg);
++
++	if (g_nl_ctx.nlfd == NULL) {
++		printk(KERN_ERR"%s: netlink_handle_init failed", __func__);
++		return -EINVAL;
++	}*/
++  
++        genl_register_family(&rsmc_genl_family);
++
++	sema_init(&g_nl_ctx.up_sema, 0);
++	sema_init(&g_nl_ctx.dn_inter_sema, 0);
++	spin_lock_init(&g_nl_ctx.up_lock);
++	spin_lock_init(&g_nl_ctx.dn_inter_lock);
++	spin_lock_init(&g_nl_ctx.dn_spi_lock);
++
++	g_nl_ctx.up_task = kthread_run(
++		rsmc_up_msg_thread,
++		NULL,
++		"rsmc_nl_up_thread");
++	if (IS_ERR(g_nl_ctx.up_task)) {
++		printk(KERN_ERR"%s: failed to create thread", __func__);
++		g_nl_ctx.up_task = NULL;
++		return -EINVAL;
++	}
++	param.sched_priority = MAX_RT_PRIO - 1;
++	sched_setscheduler(g_nl_ctx.up_task, SCHED_FIFO, &param);
++
++	g_nl_ctx.dn_task = kthread_run(
++		rsmc_dn_msg_thread,
++		NULL,
++		"rsmc_nl_dn_thread");
++	if (IS_ERR(g_nl_ctx.dn_task)) {
++		printk(KERN_ERR"%s: failed to create thread", __func__);
++		g_nl_ctx.dn_task = NULL;
++		return -EINVAL;
++	}
++	param.sched_priority = MAX_RT_PRIO - 1;
++	sched_setscheduler(g_nl_ctx.dn_task, SCHED_FIFO, &param);
++
++	g_nl_ctx.chan_state = NETLINK_MSG_LOOP_INIT;
++
++	return 0;
++}
++
++/* netlink deinit function */
++void rsmc_netlink_exit(void)
++{
++	if (g_nl_ctx.nlfd && g_nl_ctx.nlfd->sk_socket) {
++		sock_release(g_nl_ctx.nlfd->sk_socket);
++		g_nl_ctx.nlfd = NULL;
++	}
++
++	if (g_nl_ctx.up_task != NULL) {
++		kthread_stop(g_nl_ctx.up_task);
++		g_nl_ctx.up_task = NULL;
++	}
++	if (g_nl_ctx.dn_task != NULL) {
++		kthread_stop(g_nl_ctx.dn_task);
++		g_nl_ctx.dn_task = NULL;
++	}
++}
++
++int regist_model_x801(model_reg *fun, enum install_model model)
++{
++	msg_process *fn = NULL;
++
++	if (fun == NULL)
++		return -EINVAL;
++	if (model > MODEL_NUM || model < 0) {
++		printk(KERN_ERR"%s: invalid model, model is :%d", __func__, model);
++		return -EINVAL;
++	}
++	fn = fun(rsmc_nl_up_msg_notify);
++	if (fn == NULL) {
++		printk(KERN_ERR"%s: fn null:%d", __func__, model);
++		return -EINVAL;
++	}
++
++	g_nl_ctx.mod_cb[model] = fn;
++	return 0;
++}
++
++int rsmc_main_thread_x801(void *data)
++{
++	model_reg *reg_fn = NULL;
++	int rtn = 0;
++	int model;
++
++	printk(KERN_INFO"%s: enter", __func__);
++	if (rsmc_netlink_init()) {
++		printk(KERN_ERR"%s: init netlink_handle module failed", __func__);
++		g_nl_ctx.chan_state = NETLINK_MSG_LOOP_EXIT;
++		return -EINVAL;
++	}
++
++	for (model = 0; model < MODEL_NUM; model++) {
++		if (module_init_map[model].model != model) {
++			printk(KERN_ERR"%s: model init map error", __func__);
++			return -EINVAL;
++		}
++		reg_fn = module_init_map[model].reg;
++		if (reg_fn)
++			rtn += regist_model_x801(reg_fn, model);
++	}
++	if (rtn < 0)
++		return rtn;
++	g_nl_ctx.up_start = 0;
++	g_nl_ctx.up_end = 0;
++	rtn = memset_s(g_nl_ctx.up_list, sizeof(struct list_head *) * (MAX_NOR_MSG_LEN + 4),
++		0, sizeof(struct list_head *) * MAX_NOR_MSG_LEN);
++	if (rtn != EOK)
++		return -EINVAL;
++	rsmc_clear_dn_inter_msg_list();
++	rsmc_clear_dn_spi_msg_list();
++	g_nl_ctx.heartbeat_running = false;
++	printk(KERN_INFO"%s: netlink_handle module inited", __func__);
++	return 0;
++}
++
++int rsmc_init_x801(void)
++{
++	struct task_struct *task = kthread_run(rsmc_main_thread_x801, NULL, "rsmc_main_thread_x801");
++	if (IS_ERR(task)) {
++		printk(KERN_ERR"%s: failed to create thread", __func__);
++		task = NULL;
++		return -EINVAL;
++	}
++	return 0;
++}
++
++void rsmc_exit_x801(void)
++{
++	model_unreg *unreg_fn = NULL;
++	int model;
++	for (model = 0; model < MODEL_NUM; model++) {
++		if (module_init_map[model].model != model) {
++			printk(KERN_ERR"%s: model init map error", __func__);
++			continue;
++		}
++		unreg_fn = module_init_map[model].unreg;
++		if (unreg_fn != NULL)
++			unreg_fn(0);
++	}
++	g_nl_ctx.chan_state = NETLINK_MSG_LOOP_EXIT;
++	rsmc_netlink_exit();
++}
++
+diff --git a/drivers/rsmc/x801/rsmc_msg_loop_x801.h b/drivers/rsmc/x801/rsmc_msg_loop_x801.h
+new file mode 100644
+index 0000000..ec7b2a1
+--- /dev/null
++++ b/drivers/rsmc/x801/rsmc_msg_loop_x801.h
+@@ -0,0 +1,77 @@
++#ifndef RSMC_MSG_LOOP_X801_H
++#define RSMC_MSG_LOOP_X801_H
++
++#include <linux/types.h>
++
++/* Notification request issued by the upper layer is defined as: */
++struct msg_head {
++	u16 type; // Event enumeration values
++	u16 len; // The length behind this field, the limit lower 2048
++	u32 module;
++};
++
++/*
++ * This enumeration type is the netlink command types issued by the JNI.
++ * Mainly to maintain the channel with JNI.
++ */
++enum nl_cmd_type {
++	NL_MSG_REG = 0,
++	NL_MSG_REQ,
++	NL_MSG_HEARTBEAT,
++	NB_MSG_REQ_BUTT
++};
++
++/* down enumeration message after this enumeration value. */
++enum msg_type_dn {
++	CMD_DN_INIT_REQ = 0,
++	CMD_DN_ANY_REQ = 1,
++	CMD_DN_DTX_REQ = 2,
++	CMD_DN_MSG_NUM
++};
++
++/* kernel internal enumeration message after this enumeration value */
++enum msg_type_inter {
++	CMD_INTER_INIT_REQ = 2000,
++	CMD_INTER_HB_TIMER_REQ = 2001,
++	CMD_INTER_START_SPI_TIMER = 2002,
++	CMD_INTER_STOP_SPI_TIMER = 2003,
++	CMD_INTER_WAIT_STA_TIMEOUT = 2004,
++	CMD_INT_MSG_NUM,
++};
++
++/* up enumeration message after this enumeration value. */
++enum msg_type_up {
++	CMD_UP_INIT_CNF = 1000,
++	CMD_UP_ANY_IND,
++	CMD_UP_SOC_ERR_IND,
++	CMD_UP_MSG_NUM,
++};
++
++/* Message list structure */
++struct msg_entity {
++	struct list_head head;
++	struct msg_head msg;
++};
++
++/* slow Message send function */
++typedef void notify_event(struct msg_head *msg);
++typedef void msg_process(struct msg_head *req);
++typedef msg_process* model_reg(notify_event *fun);
++typedef void model_unreg(int reason);
++/* fast Message send function */
++void rsmc_clear_dn_inter_msg_list(void);
++void rsmc_clear_dn_spi_msg_list(void);
++void rsmc_nl_dn_msg_notify_inter_nonblock(struct msg_head *msg);
++struct msg_entity *rsmc_nl_dn_get_spi_msg(void);
++void rsmc_process_cmd_x801(struct msg_head *cmd);
++void rsmc_start_heartbeat_x801(void);
++void rsmc_stop_heartbeat_x801(void);
++void rsmc_update_soc_rx_jiffies(void);
++void rsmc_update_soc_tx_jiffies(void);
++int rsmc_init_x801(void);
++void rsmc_exit_x801(void);
++void send_up_soc_err(void);
++u32 get_rsmc_spi_status(void);
++
++#endif /* RSMC_MSG_LOOP_H */
++
+diff --git a/drivers/rsmc/x801/rsmc_spi_x801.c b/drivers/rsmc/x801/rsmc_spi_x801.c
+new file mode 100644
+index 0000000..c561bdd
+--- /dev/null
++++ b/drivers/rsmc/x801/rsmc_spi_x801.c
+@@ -0,0 +1,1104 @@
++#include "rsmc_spi_x801.h"
++
++#include <linux/cdev.h>
++#include <linux/delay.h>
++#include <linux/err.h>
++#include <linux/gpio.h>
++#include <linux/gpio/driver.h>
++#include <linux/gpio/machine.h>
++#include <linux/hwspinlock.h>
++#include <linux/irq.h>
++#include <linux/interrupt.h>
++#include <linux/kernel.h>
++#include <linux/list.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_gpio.h>
++#include <linux/platform_device.h>
++#include <linux/regulator/machine.h>
++#include <linux/regulator/consumer.h>
++#include <linux/spinlock.h>
++#include <uapi/linux/gpio.h>
++#include "rsmc_stdlib_s.h"
++#include <linux/spi/spi.h>
++#include <linux/pinctrl/qcom-pinctrl.h>
++#include <linux/device.h>
++#include <linux/sysfs.h>
++
++#include "../module_type.h"
++#include "rsmc_msg_loop_x801.h"
++#include "rsmc_device_x801.h"
++
++#ifdef CETCLOG_TAG
++#undef CETCLOG_TAG
++#endif
++#define CETCLOG_TAG RSMC_SPI
++
++#define RSMC_DEVICE_NAME "xiaomi_rsmc"
++#define RSMC_MISC_DEVICE_NAME "rsmc"
++#define DELAY_100_MS 100
++#define SPI_READ_RETRY_TIME 5
++
++volatile int is_pic_mode = 0;
++
++static struct smc_core_data *g_smc_core = NULL;
++
++struct smc_core_data *smc_get_core_data_x801(void)
++{
++	return g_smc_core;
++}
++
++static int smc_setup_tcxo_pwr(struct smc_core_data *cd)
++{
++	struct rsmc_power_supply *power = NULL;
++	int ret;
++
++	if (cd == NULL)
++		return 0;
++	power = &cd->rsmc_powers;
++	if (power->type == RSMC_POWER_UNUSED)
++		return 0;
++	if (power->use_count) {
++		power->use_count++;
++		return 0;
++	}
++	switch (power->type) {
++	case RSMC_POWER_LDO:
++		power->regulator = regulator_get(&cd->sdev->dev, "rsmc-tcxo-vcc");
++		if (IS_ERR_OR_NULL(power->regulator)) {
++			printk(KERN_ERR"%s: fail to get %s\n", __func__, "rsmc-tcxo-vcc");
++			return -EINVAL;
++		}
++		ret = regulator_set_voltage(power->regulator, power->ldo_value,
++			power->ldo_value);
++		if (ret) {
++			regulator_put(power->regulator);
++			printk(KERN_ERR"%s: fail to set %s\n", __func__, "rsmc-tcxo-vcc");
++			return ret;
++		}
++		printk(KERN_INFO"%s: tcxo-vcc setup succ!", __func__);
++		break;
++	case RSMC_POWER_GPIO:
++		ret = gpio_request(power->gpio, "rsmc-tcxo-vcc-gpio");
++		if (ret) {
++			printk(KERN_ERR"%s: request gpio %d for %s failed\n", __func__, power->gpio, "rsmc-tcxo-vcc-gpio");
++			return ret;
++		}
++		ret = gpio_get_value(power->gpio);
++		printk(KERN_INFO"%s: tcxo_pwr_gpio %d value %d", __func__, power->gpio, ret);
++
++		ret = gpio_direction_output(power->gpio, GPIO_LOW);
++		if (ret) {
++			printk(KERN_ERR"%s: tcxo_pwr_gpio %d output high err %d", __func__, power->gpio, ret);
++			return ret;
++		}
++
++		ret = gpio_get_value(power->gpio);
++		printk(KERN_INFO"%s: tcxo_pwr_gpio %d value %d", __func__, power->gpio, ret);
++		break;
++	default:
++		break;
++	}
++	power->use_count++;
++	return 0;
++}
++
++static int smc_setup_soc_pwr_gpio(struct smc_core_data *cd)
++{
++	int rc;
++
++	if (cd == NULL)
++		return -EINVAL;
++	if (gpio_is_valid(cd->gpios.soc_pwr_gpio)) {
++		rc = gpio_request(cd->gpios.soc_pwr_gpio, "rsmc_soc_pwr");
++		if (rc) {
++			printk(KERN_ERR"%s: soc_pwr_gpio gpio_request %d failed %d\n",
++				__func__, cd->gpios.soc_pwr_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_get_value(cd->gpios.soc_pwr_gpio);
++		printk(KERN_INFO"%s: soc_pwr_gpio %d value %d",
++			__func__, cd->gpios.soc_pwr_gpio, rc);
++
++		rc = gpio_direction_output(cd->gpios.soc_pwr_gpio, GPIO_LOW);
++		if (rc) {
++			printk(KERN_ERR"%s: soc_pwr_gpio %d output high err %d",
++				__func__, cd->gpios.soc_pwr_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_get_value(cd->gpios.soc_pwr_gpio);
++		printk(KERN_INFO"%s: soc_pwr_gpio %d value %d",
++			__func__, cd->gpios.soc_pwr_gpio, rc);
++	}
++	return 0;
++}
++
++static int smc_setup_rd_ls_gpio(struct smc_core_data *cd)
++{
++	int rc;
++
++	if (cd == NULL)
++		return -EINVAL;
++	if (gpio_is_valid(cd->gpios.rd_ls_gpio)) {
++		rc = gpio_request(cd->gpios.rd_ls_gpio, "rsmc_soc_pwr");
++		if (rc) {
++			printk(KERN_ERR"%s: rd_ls_gpio gpio_request %d failed %d\n",
++				__func__, cd->gpios.rd_ls_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_get_value(cd->gpios.rd_ls_gpio);
++		printk(KERN_INFO"%s: rd_ls_gpio %d value %d",
++			__func__, cd->gpios.rd_ls_gpio, rc);
++
++		rc = gpio_direction_output(cd->gpios.rd_ls_gpio, GPIO_LOW);
++		if (rc) {
++			printk(KERN_ERR"%s: rd_ls_gpio %d output high err %d",
++				__func__, cd->gpios.rd_ls_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_get_value(cd->gpios.rd_ls_gpio);
++		printk(KERN_INFO"%s: rd_ls_gpio %d value %d",
++			__func__, cd->gpios.rd_ls_gpio, rc);
++	}
++	return 0;
++}
++
++
++static int smc_setup_cs_gpio(struct smc_core_data *cd)
++{
++	int rc;
++
++	if (cd == NULL)
++		return -EINVAL;
++	if (gpio_is_valid(cd->gpios.cs_gpio)) {
++		rc = gpio_request(cd->gpios.cs_gpio, "rsmc_cs");
++		if (rc) {
++			printk(KERN_ERR"%s: cs_gpio gpio_request %d failed %d\n",
++				__func__, cd->gpios.cs_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_get_value(cd->gpios.cs_gpio);
++		printk(KERN_INFO"%s: cs_gpio %d value %d",
++			__func__, cd->gpios.cs_gpio, rc);
++
++		rc = gpio_direction_output(cd->gpios.cs_gpio, GPIO_LOW);
++		if (rc) {
++			printk(KERN_ERR"%s: cs_gpio %d output high err %d",
++				__func__, cd->gpios.cs_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_get_value(cd->gpios.cs_gpio);
++		printk(KERN_INFO"%s: cs_gpio %d value %d",
++			__func__, cd->gpios.cs_gpio, rc);
++	}
++	return 0;
++}
++
++static int smc_setup_soc_en_gpio(struct smc_core_data *cd)
++{
++	int rc;
++
++	if (cd == NULL)
++		return -EINVAL;
++	if (gpio_is_valid(cd->gpios.soc_en_gpio)) {
++		rc = gpio_request(cd->gpios.soc_en_gpio, "rsmc_soc_en");
++		if (rc) {
++			printk(KERN_ERR"%s: soc_en_gpio %d request failed %d\n",
++				__func__, cd->gpios.soc_en_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_get_value(cd->gpios.soc_en_gpio);
++		printk(KERN_INFO"%s: soc_en_gpio %d value %d",
++			__func__, cd->gpios.soc_en_gpio, rc);
++
++		rc = gpio_direction_output(cd->gpios.soc_en_gpio, GPIO_LOW);
++		if (rc) {
++			printk(KERN_ERR"%s: soc_en_gpio gpio %d output high err %d",
++				__func__, cd->gpios.soc_en_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_get_value(cd->gpios.soc_en_gpio);
++		printk(KERN_INFO"%s: soc_en_gpio %d value %d",
++			__func__, cd->gpios.soc_en_gpio, rc);
++	}
++	return 0;
++}
++
++static int smc_setup_mcu_reset_gpio(struct smc_core_data *cd)
++{
++	int rc;
++
++	if (cd == NULL)
++		return -EINVAL;
++	if (gpio_is_valid(cd->gpios.mcu_reset_gpio)) {
++		rc = gpio_request(cd->gpios.mcu_reset_gpio, "rsmc_mcu_reset");
++		if (rc) {
++			printk(KERN_ERR"%s: mcu_reset_gpio %d failed %d\n",
++				__func__, cd->gpios.mcu_reset_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_get_value(cd->gpios.mcu_reset_gpio);
++		printk(KERN_INFO"%s: mcu_reset_gpio %d value %d",
++			__func__, cd->gpios.mcu_reset_gpio, rc);
++
++		rc = gpio_direction_output(cd->gpios.mcu_reset_gpio, GPIO_LOW);
++		if (rc) {
++			printk(KERN_ERR"%s: mcu_reset_gpio %d output high err %d",
++				__func__, cd->gpios.mcu_reset_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_get_value(cd->gpios.mcu_reset_gpio);
++		printk(KERN_INFO"%s: mcu_reset_gpio %d value %d",
++			__func__, cd->gpios.mcu_reset_gpio, rc);
++	}
++	return 0;
++}
++
++static int smc_setup_tx_ant_gpio(struct smc_core_data *cd)
++{
++	int rc;
++
++	if (cd == NULL)
++		return -EINVAL;
++	if (gpio_is_valid(cd->gpios.tx_ant_gpio)) {
++		rc = gpio_request(cd->gpios.tx_ant_gpio, "rsmc_tx_ant");
++		if (rc) {
++			printk(KERN_ERR"%s: tx_ant_gpio %d request failed %d\n",
++				__func__, cd->gpios.tx_ant_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_get_value(cd->gpios.tx_ant_gpio);
++		printk(KERN_INFO"%s: tx_ant_gpio %d value %d",
++			__func__, cd->gpios.tx_ant_gpio, rc);
++
++		rc = gpio_direction_output(cd->gpios.tx_ant_gpio, GPIO_LOW);
++		if (rc) {
++			printk(KERN_ERR"%s: tx_ant_gpio %d output low err %d",
++				__func__, cd->gpios.tx_ant_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_get_value(cd->gpios.tx_ant_gpio);
++		printk(KERN_INFO"%s: tx_ant_gpio %d value %d",
++			__func__, cd->gpios.tx_ant_gpio, rc);
++	}
++	return 0;
++}
++
++static int smc_setup_rx_ant_gpio(struct smc_core_data *cd)
++{
++	int rc;
++
++	if (cd == NULL)
++		return -EINVAL;
++	if (gpio_is_valid(cd->gpios.rx_ant_gpio)) {
++		rc = gpio_request(cd->gpios.rx_ant_gpio, "rsmc_rx_ant");
++		if (rc) {
++			printk(KERN_ERR"%s: rx_ant_gpio %d request failed %d\n",
++				__func__, cd->gpios.rx_ant_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_get_value(cd->gpios.rx_ant_gpio);
++		printk(KERN_INFO"%s: rx_ant_gpio %d value %d",
++			__func__, cd->gpios.rx_ant_gpio, rc);
++
++		rc = gpio_direction_output(cd->gpios.rx_ant_gpio, GPIO_LOW);
++		if (rc) {
++			printk(KERN_ERR"%s: rx_ant_gpio %d output high err %d",
++				__func__, cd->gpios.rx_ant_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_get_value(cd->gpios.rx_ant_gpio);
++		printk(KERN_INFO"%s: rx_ant_gpio %d value %d",
++			__func__, cd->gpios.rx_ant_gpio, rc);
++	}
++	return 0;
++}
++
++static int smc_setup_irq_gpio(struct smc_core_data *cd)
++{
++	int rc;
++	if (cd == NULL) {
++		printk(KERN_ERR"%s: cd null", __func__);
++		return -EINVAL;
++	}
++	if (gpio_is_valid(cd->gpios.irq_gpio)) {
++		rc = gpio_request(cd->gpios.irq_gpio, "rsmc_irq");
++		if (rc) {
++			printk(KERN_ERR"%s: irq_gpio %d request failed %d\n",
++				__func__, cd->gpios.irq_gpio, rc);
++			return rc;
++		}
++
++		rc = gpio_get_value(cd->gpios.irq_gpio);
++		printk(KERN_INFO"%s: irq_gpio %d value %d",
++			__func__, cd->gpios.irq_gpio, rc);
++
++		gpio_set_value(cd->gpios.irq_gpio, GPIO_HIGH);
++                msm_gpio_mpm_wake_set((cd->gpios.irq_gpio - 512), true);
++
++		rc = gpio_direction_input(cd->gpios.irq_gpio);
++		if (rc) {
++			printk(KERN_ERR"%s: irq_gpio %d input err %d",
++				__func__, cd->gpios.irq_gpio, rc);
++			return rc;
++		}
++		rc = gpio_get_value(cd->gpios.irq_gpio);
++		printk(KERN_INFO"%s: irq_gpio %d value %d",
++			__func__, cd->gpios.irq_gpio, rc);
++	}
++	return 0;
++}
++
++static int smc_setup_gpio(struct smc_core_data *cd)
++{
++	int rc;
++
++	if (cd == NULL)
++		return -EINVAL;
++	// tcxo pwr
++	rc = smc_setup_tcxo_pwr(cd);
++	// cs
++	rc = smc_setup_cs_gpio(cd);
++	// chip pwr gpio
++	rc = smc_setup_soc_pwr_gpio(cd);
++	// init gpio
++	rc = smc_setup_soc_en_gpio(cd);
++	// reset gpio
++	rc = smc_setup_mcu_reset_gpio(cd);
++	// ant tx gpio
++	rc = smc_setup_tx_ant_gpio(cd);
++	// rx ant gpio
++	rc = smc_setup_rx_ant_gpio(cd);
++	// IRQ GPIO
++	rc = smc_setup_irq_gpio(cd);
++	// rd ls en GPIO
++	rc = smc_setup_rd_ls_gpio(cd);
++	return 0;
++}
++
++static void smc_free_gpio(struct smc_core_data *cd)
++{
++	if (cd == NULL)
++		return;
++	if (gpio_is_valid(cd->gpios.soc_pwr_gpio))
++		gpio_free(cd->gpios.soc_pwr_gpio);
++	if (gpio_is_valid(cd->gpios.cs_gpio))
++		gpio_free(cd->gpios.cs_gpio);
++	if (gpio_is_valid(cd->gpios.soc_en_gpio))
++		gpio_free(cd->gpios.soc_en_gpio);
++	if (gpio_is_valid(cd->gpios.mcu_reset_gpio))
++		gpio_free(cd->gpios.mcu_reset_gpio);
++	if (gpio_is_valid(cd->gpios.pa_pwr_gpio))
++		gpio_free(cd->gpios.pa_pwr_gpio);
++	if (gpio_is_valid(cd->gpios.tx_ant_gpio))
++		gpio_free(cd->gpios.tx_ant_gpio);
++	if (gpio_is_valid(cd->gpios.rx_ant_gpio))
++		gpio_free(cd->gpios.rx_ant_gpio);
++	if (gpio_is_valid(cd->gpios.irq_gpio))
++		gpio_free(cd->gpios.irq_gpio);
++	if (gpio_is_valid(cd->gpios.rd_ls_gpio))
++		gpio_free(cd->gpios.rd_ls_gpio);
++}
++
++static void rsmc_tcxo_power_free(struct smc_core_data *cd)
++{
++	struct rsmc_power_supply *power = NULL;
++
++	if (cd == NULL)
++		return;
++	power = &cd->rsmc_powers;
++	if (power->type == RSMC_POWER_UNUSED)
++		return;
++	if ((--power->use_count) > 0)
++		return;
++
++	switch (power->type) {
++	case RSMC_POWER_LDO:
++		if (IS_ERR_OR_NULL(power->regulator)) {
++			printk(KERN_ERR"%s:fail to get %s\n", __func__, "tcxo-vcc");
++			return;
++		}
++		regulator_put(power->regulator);
++		break;
++	case RSMC_POWER_GPIO:
++		gpio_direction_output(power->gpio, 0);
++		gpio_free(power->gpio);
++		break;
++	default:
++		printk(KERN_ERR"%s: invalid power type %d\n",
++			__func__, power->type);
++		break;
++	}
++}
++
++static int smc_setup_spi(struct smc_core_data *cd)
++{
++	int rc;
++
++	printk(KERN_INFO"%s: enter", __func__);
++	if (cd == NULL)
++		return -EINVAL;
++	cd->sdev->bits_per_word = X801_MIN_BITS_PER_WORD;
++	cd->sdev->mode = SPI_MODE_0;
++	cd->sdev->max_speed_hz = X801_MIN_SPEED;
++
++	rc = spi_setup(cd->sdev);
++	if (rc) {
++		printk(KERN_ERR"%s: spi setup fail\n", __func__);
++		return rc;
++	}
++	printk(KERN_INFO"%s: succ", __func__);
++	return 0;
++}
++
++static irqreturn_t rsmc_irq_thread(int irq, void *dev_id)
++{
++	struct smc_core_data *cd = (struct smc_core_data *)dev_id;
++	disable_irq_nosync(cd->irq);
++	printk(KERN_INFO"%s: irq:%d, spi status:%d", __func__, cd->irq, get_rsmc_spi_status());
++	rsmc_spi_recv_proc();
++	enable_irq(cd->irq);
++	return IRQ_HANDLED;
++}
++
++void rsmc_spi_irq_ctl_x801(bool ctl)
++{
++	struct smc_core_data *cd = smc_get_core_data_x801();
++	if (ctl)
++		enable_irq(cd->irq);
++	else
++		disable_irq(cd->irq);
++	printk(KERN_INFO"%s: irq:%d,ctl:%d", __func__, cd->irq, (u32)ctl);
++}
++
++int smc_setup_irq(struct smc_core_data *cd)
++{
++	int rc, irq;
++	unsigned long irq_flag_type;
++
++	if (cd == NULL) {
++		printk(KERN_ERR"%s: smc_core_data is null\n", __func__);
++		return -EINVAL;
++	}
++
++	irq = gpio_to_irq(cd->gpios.irq_gpio);
++	irq_flag_type = IRQF_TRIGGER_FALLING | IRQF_ONESHOT | IRQF_NO_SUSPEND;
++
++	rc = request_threaded_irq(irq, NULL, rsmc_irq_thread, irq_flag_type, "rsmc", cd);
++	if (rc) {
++		printk(KERN_ERR"%s: irq:%d,rc:%d", __func__, irq, rc);
++		return rc;
++	}
++	printk(KERN_INFO"%s: irq:%d,rc:%d", __func__, irq, rc);
++	enable_irq_wake(irq);
++	disable_irq(irq);
++	cd->irq = irq;
++
++	return 0;
++}
++
++static int smc_core_init(struct smc_core_data *cd)
++{
++	int rc;
++	dev_set_drvdata(&cd->sdev->dev, cd);
++	rc = smc_setup_irq(cd);
++	if (rc) {
++		printk(KERN_ERR"%s:failed to setup irq", __func__);
++		return 0;
++	}
++	atomic_set(&cd->register_flag, 1);
++	return 0;
++}
++
++int spi_read_data_valid(const unsigned char *data, unsigned int length, int *i)
++{
++	for (*i = 0; *i < length; (*i)++) {
++		if (data[*i] != 0)
++			return 1;
++	}
++	return 0;
++}
++
++void rsmc_spi_cs_set(u32 control)
++{
++#ifdef X801_SPI_CS
++	struct smc_core_data *cd = smc_get_core_data_x801();
++	if (cd == NULL)
++		return;
++	gpio_set_value(cd->gpios.cs_gpio, control);
++#endif
++}
++
++int rsmc_spi_read_x801(unsigned char *data, unsigned int length)
++{
++	int retval;
++	struct smc_core_data *cd = smc_get_core_data_x801();
++	mutex_lock(&cd->spi_mutex);
++	retval = memset_s(&cd->t, sizeof(struct spi_transfer),
++		0x00, sizeof(struct spi_transfer));
++	if (retval != EOK)
++		printk(KERN_ERR"%s: memset_s t fail", __func__);
++	retval = memset_s(cd->tx_buf, sizeof(cd->tx_buf), 0, sizeof(cd->tx_buf));
++	if (retval != EOK)
++		printk(KERN_ERR"%s: memset_s tx_buf fail", __func__);
++	spi_message_init(&cd->msg);
++	cd->t.len = length;
++	cd->t.tx_buf = cd->tx_buf;
++	cd->t.rx_buf = data;
++#ifdef X801_SPI_CS
++	cd->t.cs_change = 0;
++#else
++	cd->t.cs_change = 1;
++#endif
++	cd->t.bits_per_word = X801_MAX_BITS_PER_WORD;
++	spi_message_add_tail(&cd->t, &cd->msg);
++	rsmc_spi_cs_set(GPIO_LOW);
++	retval = spi_sync(cd->sdev, &cd->msg);
++	rsmc_spi_cs_set(GPIO_HIGH);
++	if (retval == 0)
++		retval = length;
++	else
++		printk(KERN_ERR"%s: spi_sync fail %d", __func__, retval);
++	mutex_unlock(&cd->spi_mutex);
++
++	return retval;
++}
++
++int rsmc_spi_write_x801(unsigned char *data, unsigned int length)
++{
++	int ret;
++	struct smc_core_data *cd = smc_get_core_data_x801();
++	mutex_lock(&cd->spi_mutex);
++	ret = memset_s(&cd->t, sizeof(struct spi_transfer),
++		0x00, sizeof(struct spi_transfer));
++	if (ret != EOK)
++		printk(KERN_ERR"%s: memset_s fail", __func__);
++	ret = memset_s(cd->tx_buf, sizeof(cd->tx_buf), 0, sizeof(cd->tx_buf));
++	if (ret != EOK)
++		printk(KERN_ERR"%s: tx_buf memset_s fail", __func__);
++	ret = memcpy_s(cd->tx_buf, sizeof(cd->tx_buf), data, length);
++	if (ret != EOK)
++		printk(KERN_ERR"%s: tx_buf memcpy_s fail", __func__);
++
++	spi_message_init(&cd->msg);
++	cd->t.len = length;
++	cd->t.tx_buf = cd->tx_buf;
++#ifdef X801_SPI_CS
++	cd->t.cs_change = 0;
++#else
++	cd->t.cs_change = 1;
++#endif
++	cd->t.bits_per_word = X801_MAX_BITS_PER_WORD;
++	spi_message_add_tail(&cd->t, &cd->msg);
++	rsmc_spi_cs_set(GPIO_LOW);
++	ret = spi_sync(cd->sdev, &cd->msg);
++	rsmc_spi_cs_set(GPIO_HIGH);
++	if (ret == 0)
++		ret = length;
++	else
++		printk(KERN_ERR"%s: spi_sync error = %d\n", __func__, ret);
++	mutex_unlock(&cd->spi_mutex);
++
++	return ret;
++}
++
++int rsmc_spi_reg_read(u32 addr, u32 *value)
++{
++	int rc, ret;
++	struct smc_core_data *cd = smc_get_core_data_x801();
++
++	if (value == NULL)
++		return -EINVAL;
++	mutex_lock(&cd->spi_mutex);
++
++	cd->tx_buff[0] = 0x80 | addr;
++
++	/* read data */
++	ret = memset_s(&cd->t, sizeof(struct spi_transfer), 0, sizeof(struct spi_transfer));
++	if (ret != EOK)
++		printk(KERN_ERR"%s: memset_s fail", __func__);
++
++	spi_message_init(&cd->msg);
++
++	cd->t.rx_buf = cd->rx_buff;
++	cd->t.tx_buf = cd->tx_buff;
++	cd->t.len = sizeof(u32);
++#ifdef X801_SPI_CS
++	cd->t.cs_change = 0;
++#else
++	cd->t.cs_change = 1;
++#endif
++	cd->t.bits_per_word = X801_MIN_BITS_PER_WORD;
++	spi_message_add_tail(&cd->t, &cd->msg);
++	rsmc_spi_cs_set(GPIO_LOW);
++	rc = spi_sync(cd->sdev, &cd->msg);
++	rsmc_spi_cs_set(GPIO_HIGH);
++	if (rc) {
++		printk(KERN_ERR"%s: spi_sync %d\n", __func__, rc);
++		mdelay(SPI_MSLEEP_SHORT_TIME);
++		rc = spi_sync(cd->sdev, &cd->msg);
++		printk(KERN_ERR"%s: spi_sync %d\n", __func__, rc);
++	}
++	*value = (cd->rx_buff[0]<<24) |
++		(cd->rx_buff[1]<<16) |
++		(cd->rx_buff[2]<<8) |
++		(cd->rx_buff[3]);
++	mutex_unlock(&cd->spi_mutex);
++
++	printk(KERN_INFO"%s: addr:%d,value:0x%x", __func__, addr, *value);
++
++	return rc;
++}
++
++int rsmc_spi_reg_write(u32 addr, u32 value)
++{
++	int rc, ret;
++	struct smc_core_data *cd = smc_get_core_data_x801();
++
++	mutex_lock(&cd->spi_mutex);
++
++	/* set header */
++	cd->tx_buff[0] = addr & 0x7F;
++	cd->tx_buff[1] = (0xff & (value >> 16));
++	cd->tx_buff[2] = (0xff & (value >> 8));
++	cd->tx_buff[3] = (0xff & value);
++
++	/* write data */
++	ret = memset_s(&cd->t, sizeof(struct spi_transfer), 0, sizeof(struct spi_transfer));
++	if (ret != EOK)
++		printk(KERN_ERR"%s: memset_s fail", __func__);
++
++	spi_message_init(&cd->msg);
++
++	cd->t.tx_buf = cd->tx_buff;
++	cd->t.rx_buf = cd->rx_buff;
++	cd->t.len = sizeof(u32);
++#ifdef X801_SPI_CS
++	cd->t.cs_change = 0;
++#else
++	cd->t.cs_change = 1;
++#endif
++	cd->t.bits_per_word = X801_MIN_BITS_PER_WORD;
++	spi_message_add_tail(&cd->t, &cd->msg);
++	rsmc_spi_cs_set(GPIO_LOW);
++	rc = spi_sync(cd->sdev, &cd->msg);
++	rsmc_spi_cs_set(GPIO_HIGH);
++	if (rc) {
++		printk(KERN_ERR"%s: spi_sync %d\n", __func__, rc);
++		mdelay(SPI_MSLEEP_SHORT_TIME);
++		rc = spi_sync(cd->sdev, &cd->msg);
++		printk(KERN_ERR"%s: spi_sync %d\n", __func__, rc);
++	}
++
++	mutex_unlock(&cd->spi_mutex);
++
++	return rc;
++}
++
++int rsmc_spi_set_min_speed(void)
++{
++	int rc;
++	struct smc_core_data *cd = smc_get_core_data_x801();
++	if (cd == NULL)
++		return -EINVAL;
++	cd->sdev->bits_per_word = X801_MIN_BITS_PER_WORD;
++	cd->sdev->mode = SPI_MODE_0;
++	cd->sdev->max_speed_hz = X801_MIN_SPEED;
++	rc = spi_setup(cd->sdev);
++	if (rc) {
++		printk(KERN_ERR"%s: spi setup fail\n", __func__);
++		return rc;
++	}
++	printk(KERN_INFO"%s: set speed %d succ", __func__, cd->sdev->max_speed_hz);
++	return 0;
++}
++
++int rsmc_spi_set_max_speed(void)
++{
++	int rc;
++	struct smc_core_data *cd = smc_get_core_data_x801();
++	if (cd == NULL)
++		return -EINVAL;
++	cd->sdev->bits_per_word = X801_MAX_BITS_PER_WORD;
++	cd->sdev->mode = SPI_MODE_0;
++	cd->sdev->max_speed_hz = X801_MAX_SPEED;
++	rc = spi_setup(cd->sdev);
++	if (rc) {
++		printk(KERN_ERR"%s: spi setup fail\n", __func__);
++		return rc;
++	}
++	printk(KERN_INFO"%s: set speed %d succ", __func__, cd->sdev->max_speed_hz);
++	return 0;
++}
++
++int rsmc_register_dev_x801(struct smc_device *dev)
++{
++	int rc = -EINVAL;
++	struct smc_core_data *cd = smc_get_core_data_x801();
++
++	printk(KERN_INFO"%s: enter", __func__);
++
++	if (dev == NULL || cd == NULL) {
++		printk(KERN_ERR"%s: input null", __func__);
++		goto register_err;
++	}
++	/* check device configed ot not */
++	if (atomic_read(&cd->register_flag)) {
++		printk(KERN_ERR"%s: smc have registerd", __func__);
++		goto register_err;
++	}
++	dev->smc_core = cd;
++	dev->gpios = &cd->gpios;
++	dev->sdev = cd->sdev;
++	cd->smc_dev = dev;
++
++	rc = smc_setup_gpio(cd);
++	if (rc) {
++		printk(KERN_ERR"%s: spi dev init fail", __func__);
++		goto dev_init_err;
++	}
++	rc = smc_setup_spi(cd);
++	if (rc) {
++		printk(KERN_ERR"%s: spi dev init fail", __func__);
++		goto err;
++	}
++
++	rc = smc_core_init(cd);
++	if (rc) {
++		printk(KERN_ERR"%s: core init", __func__);
++		goto err;
++	}
++	return 0;
++err:
++	smc_free_gpio(cd);
++	rsmc_tcxo_power_free(cd);
++dev_init_err:
++	cd->smc_dev = 0;
++register_err:
++	return rc;
++}
++
++int rsmc_unregister_dev_x801(struct smc_device *dev)
++{
++	struct smc_core_data *cd = smc_get_core_data_x801();
++
++	smc_free_gpio(cd);
++	rsmc_tcxo_power_free(cd);
++	return 0;
++}
++
++static int smc_parse_tcxo_power_config(struct device_node *smc_node,
++	struct smc_core_data *cd)
++{
++	struct rsmc_power_supply *power = NULL;
++	int rc;
++	u32 value;
++
++	power = &cd->rsmc_powers;
++	rc = of_property_read_u32(smc_node, "rsmc-tcxo-vcc-type", &power->type);
++	if (rc || power->type == RSMC_POWER_UNUSED) {
++		printk(KERN_INFO"%s: power type not config or 0, unused\n", __func__);
++		return 0;
++	}
++	switch (power->type) {
++	case RSMC_POWER_GPIO:
++		power->gpio = of_get_named_gpio(smc_node, "tcxo_pwr_gpio", 0);
++		printk(KERN_INFO"rsmc-vcc-gpio = %d\n", power->gpio);
++		break;
++	case RSMC_POWER_LDO:
++		rc = of_property_read_u32(smc_node, "rsmc-tcxo-vcc-value",
++				&power->ldo_value);
++		printk(KERN_INFO"rsmc-tcxo-vcc-value = %d\n", power->ldo_value);
++		break;
++	default:
++		printk(KERN_INFO"%s: invaild power type %d", __func__, power->type);
++		break;
++	}
++	rc = of_property_read_u32(smc_node, "tcxo_pwr_after_delay_ms", &value);
++	if (!rc) {
++		power->tcxo_pwr_after_delay_ms = (u32)value;
++		printk(KERN_INFO"%s: tcxo_pwr_after_delay_ms %d\n", __func__, value);
++	}
++	return 0;
++}
++
++int smc_parse_gpio_config_x801(struct device_node *smc_node,
++	struct smc_core_data *cd)
++{
++	u32 value;
++	if ((smc_node == NULL) || (cd == NULL)) {
++		printk(KERN_INFO"%s: input null\n", __func__);
++		return -ENODEV;
++	}
++	value = of_get_named_gpio(smc_node, "soc_pwr_gpio", 0);
++	printk(KERN_INFO"pwr_gpio = %d", value);
++	cd->gpios.soc_pwr_gpio = (u32)value;
++
++	value = of_get_named_gpio(smc_node, "cs_gpio", 0);
++	printk(KERN_INFO"cs_gpio = %d", value);
++	cd->gpios.cs_gpio = (u32)value;
++
++	value = of_get_named_gpio(smc_node, "en_gpio", 0);
++	printk(KERN_INFO"soc_en_gpio = %d", value);
++	cd->gpios.soc_en_gpio = value;
++
++	value = of_get_named_gpio(smc_node, "mcu_rst_gpio", 0);
++	printk(KERN_INFO"rst_gpio = %d", value);
++	cd->gpios.mcu_reset_gpio = value;
++
++	value = of_get_named_gpio(smc_node, "pa_gpio", 0);
++	printk(KERN_INFO"pa_gpio = %d", value);
++	cd->gpios.pa_pwr_gpio = value;
++
++	value = of_get_named_gpio(smc_node, "rx_ant_gpio", 0);
++	printk(KERN_INFO"rx_ant_gpio = %d", value);
++	cd->gpios.rx_ant_gpio = value;
++
++	value = of_get_named_gpio(smc_node, "tx_ant_gpio", 0);
++	printk(KERN_INFO"tx_ant_gpio = %d", value);
++	cd->gpios.tx_ant_gpio = value;
++
++	value = of_get_named_gpio(smc_node, "irq_gpio", 0);
++	printk(KERN_INFO"irq_gpio = %d", value);
++	cd->gpios.irq_gpio = value;
++
++	value = of_get_named_gpio(smc_node, "tt_bd_sel_gpio", 0);
++	printk(KERN_INFO"tt_bd_sel_gpio = %d", value);
++	cd->gpios.tt_bd_sel_gpio = value;
++
++	value = of_get_named_gpio(smc_node, "vdet_sel_gpio", 0);
++	printk(KERN_INFO"vdet_sel_gpio = %d", value);
++	cd->gpios.vdet_sel_gpio = value;
++
++	value = of_get_named_gpio(smc_node, "pa_enable_gpio", 0);
++	printk(KERN_INFO"pa_enable_gpio = %d", value);
++	cd->gpios.pa_enable_gpio = value;
++
++	value = of_get_named_gpio(smc_node, "rd_ls_gpio", 0);
++	printk(KERN_INFO"rd_ls_gpio = %d", value);
++	cd->gpios.rd_ls_gpio = value;
++
++	value = of_get_named_gpio(smc_node, "rsmc_vc1_ant_gpio", 0);
++	 of_property_read_u32(smc_node,"rsmc_vc1_default_value",&cd->gpios.vc1_default_value);
++	printk(KERN_INFO"rsmc_vc1_ant_gpio = %d, default_value = %d",
++		value, cd->gpios.vc1_default_value);
++	cd->gpios.vc1_ant_gpio = value;
++
++	value = of_get_named_gpio(smc_node, "rsmc_vc2_ant_gpio", 0);
++	of_property_read_u32(smc_node,"rsmc_vc2_default_value",&cd->gpios.vc2_default_value);
++	printk(KERN_ERR"rsmc_vc2_ant_gpio = %d, default_value = %d",
++		value, cd->gpios.vc2_default_value);
++	cd->gpios.vc2_ant_gpio = value;
++
++	value = of_get_named_gpio(smc_node, "rsmc_vc3_ant_gpio", 0);
++    of_property_read_u32(smc_node,"rsmc_vc3_default_value",&cd->gpios.vc3_default_value);
++	printk(KERN_INFO"rsmc_vc3_ant_gpio = %d, default_value = %d",
++		value, cd->gpios.vc3_default_value);
++	cd->gpios.vc3_ant_gpio = value;
++
++	cd->pa_power = regulator_get(&cd->sdev->dev, "rsmc-pa-dcdc");
++	return 0;
++}
++
++int smc_parse_spi_config_x801(struct device_node *smc_node,
++	struct smc_core_data *cd)
++{
++	int rc;
++	u32 value;
++	struct smc_spi_config *spi_config = NULL;
++
++	if (smc_node == NULL || cd == NULL) {
++		printk(KERN_INFO"%s: input null\n", __func__);
++		return -ENODEV;
++	}
++
++	spi_config = &cd->spi_config;
++
++	rc = of_property_read_u32(smc_node, "spi-max-frequency", &value);
++	if (!rc) {
++		spi_config->max_speed_hz = value;
++		printk(KERN_INFO"%s: spi-max-frequency configured %d\n",
++				__func__, value);
++	}
++	rc = of_property_read_u32(smc_node, "spi-bus-id", &value);
++	if (!rc) {
++		spi_config->bus_id = (u8)value;
++		printk(KERN_INFO"%s: spi-bus-id configured %d\n", __func__, value);
++	}
++	rc = of_property_read_u32(smc_node, "spi-mode", &value);
++	if (!rc) {
++		spi_config->mode = value;
++		printk(KERN_INFO"%s: spi-mode configured %d\n", __func__, value);
++	}
++	rc = of_property_read_u32(smc_node, "bits-per-word", &value);
++	if (!rc) {
++		spi_config->bits_per_word = value;
++		printk(KERN_INFO"%s: bits-per-word configured %d\n", __func__, value);
++	}
++
++	if (!cd->spi_config.max_speed_hz)
++		cd->spi_config.max_speed_hz = SMC_SPI_SPEED_DEFAULT;
++	if (!cd->spi_config.mode)
++		cd->spi_config.mode = SPI_MODE_0;
++	if (!cd->spi_config.bits_per_word)
++		cd->spi_config.bits_per_word = SMC_SPI_DEFAULT_BITS_PER_WORD;
++
++	cd->sdev->mode = spi_config->mode;
++	cd->sdev->max_speed_hz = spi_config->max_speed_hz;
++	cd->sdev->bits_per_word = spi_config->bits_per_word;
++	return 0;
++}
++
++int smc_parse_config_x801(struct device_node *smc_node,
++	struct smc_core_data *cd)
++{
++	int ret;
++
++	if ((smc_node == NULL) || (cd == NULL)) {
++		printk(KERN_INFO"%s: input null\n", __func__);
++		return -ENODEV;
++	}
++
++	ret = smc_parse_tcxo_power_config(smc_node, cd);
++	if (ret != 0)
++		return ret;
++	ret = smc_parse_gpio_config_x801(smc_node, cd);
++	if (ret != 0)
++		return ret;
++	ret = smc_parse_spi_config_x801(smc_node, cd);
++	if (ret != 0)
++		return ret;
++
++	cd->smc_node = smc_node;
++
++	return 0;
++}
++
++static ssize_t rsmc_pic_show(struct device *dev,struct device_attribute *attr, char *buf)
++{
++	return 0;
++}
++
++static ssize_t rsmc_pic_store(struct device *dev,struct device_attribute *attr, const char *buf,size_t count)
++{
++	if (buf[0] == '1'){
++          is_pic_mode = 1;
++          printk(KERN_ERR"Set rsmc_pic to 1\n");
++        }
++  	else if (buf[0] == '2'){
++          is_pic_mode = 2;
++          printk(KERN_ERR"Set rsmc_pic to 2\n");
++        }
++	else{
++          is_pic_mode = 0;
++          printk(KERN_ERR"Set rsmc_pic to 0\n");
++        }
++	return count;
++}
++
++static DEVICE_ATTR(rsmc_pic,0664,rsmc_pic_show,rsmc_pic_store);
++
++static struct attribute *dev_attrs[] = {
++  	&dev_attr_rsmc_pic.attr,
++  	NULL,
++ };
++
++static struct attribute_group dev_attr_group = {
++  	.attrs = dev_attrs,
++};
++static int smc_probe(struct spi_device *sdev)
++{
++	struct smc_core_data *cd = NULL;
++	int rc;
++	int ret=0;
++
++	printk(KERN_INFO"%s: in\n", __func__);
++
++	cd = kzalloc(sizeof(struct smc_core_data), GFP_KERNEL);
++	if (cd == NULL)
++		return -ENOMEM;
++	cd->sdev = sdev;
++	rc = smc_parse_config_x801(sdev->dev.of_node, cd);
++	if (rc) {
++		printk(KERN_ERR"%s: parse dts fail\n", __func__);
++		kfree(cd);
++		return -ENODEV;
++	}
++	mutex_init(&cd->spi_mutex);
++	atomic_set(&cd->register_flag, 0);
++	spi_set_drvdata(sdev, cd);
++	rc = memset_s(cd->tx_buf, sizeof(cd->tx_buf), 0x00, sizeof(cd->tx_buf));
++	if (rc != EOK)
++		return -ENODEV;
++	g_smc_core = cd;
++  
++	ret = sysfs_create_group(&sdev->dev.kobj,&dev_attr_group);
++	if (ret < 0)
++          printk(KERN_INFO"sysfs_create_group failed\n");
++	printk(KERN_INFO"%s: out\n", __func__);
++	return 0;
++}
++
++static void smc_remove(struct spi_device *sdev)
++{
++	struct smc_core_data *cd = spi_get_drvdata(sdev);
++
++	printk(KERN_INFO"%s: in\n", __func__);
++	mutex_destroy(&cd->spi_mutex);
++	kfree(cd);
++	cd = NULL;
++	sysfs_remove_group(&sdev->dev.kobj,&dev_attr_group);
++}
++
++const struct of_device_id g_rsmc_psoc_match_table_x801[] = {
++	{.compatible = "xiaomi_rsmc"},
++	{},
++};
++EXPORT_SYMBOL_GPL(g_rsmc_psoc_match_table_x801);
++
++static const struct spi_device_id g_rsmc_device_id_x801[] = {
++	{RSMC_DEVICE_NAME, 1},
++	{}
++};
++
++MODULE_DEVICE_TABLE(spi, g_rsmc_device_id_x801);
++
++static struct spi_driver g_rsmc_spi_driver = {
++	.probe = smc_probe,
++	.remove = smc_remove,
++	.id_table = g_rsmc_device_id_x801,
++	.driver = {
++		.name = RSMC_DEVICE_NAME,
++		.owner = THIS_MODULE,
++		.bus = &spi_bus_type,
++		.of_match_table = of_match_ptr(g_rsmc_psoc_match_table_x801),
++	},
++};
++
++int rsmc_spi_init_x801(void)
++{
++	int ret = spi_register_driver(&g_rsmc_spi_driver);
++
++	printk(KERN_INFO"%s: call spi_register_driver ret %d", __func__, ret);
++	return ret;
++}
++
++void rsmc_spi_exit_x801(void)
++{
++	spi_unregister_driver(&g_rsmc_spi_driver);
++}
++
+diff --git a/drivers/rsmc/x801/rsmc_spi_x801.h b/drivers/rsmc/x801/rsmc_spi_x801.h
+new file mode 100644
+index 0000000..ff916f1
+--- /dev/null
++++ b/drivers/rsmc/x801/rsmc_spi_x801.h
+@@ -0,0 +1,152 @@
++#ifndef RSMC_SPI_X801_H
++#define RSMC_SPI_X801_H
++
++//#include <cetc_platform/log/cetc_log.h>
++#include <linux/compat.h>
++#include <linux/completion.h>
++#include <linux/ctype.h>
++#include <linux/input.h>
++#include <linux/list.h>
++#include <linux/platform_device.h>
++#include <linux/pm_wakeup.h>
++#include <linux/spi/spi.h>
++#include <linux/workqueue.h>
++#include <uapi/linux/sched/types.h>
++#include <linux/regulator/consumer.h>
++
++#include "rsmc_msg_loop_x801.h"
++
++#define GPIO_LOW 0
++#define GPIO_HIGH 1
++#define SMC_SPI_SPEED_DEFAULT (1 * 1000 * 1000)
++#define SMC_SPI_DEFAULT_BITS_PER_WORD 8
++#define ENABLE_SIGNAL_DELAY_MS 5
++#define MCU_RST_SIGNAL_DELAY_MS 5
++#define SPI_MSLEEP_SHORT_TIME 5
++
++#define X801_MIN_BITS_PER_WORD 8
++#define X801_MIN_SPEED (1625 * 1000)
++
++#define X801_MAX_BITS_PER_WORD 8
++#define X801_MAX_SPEED (5000 * 1000)
++
++#define REG00_VALUE 0x527091
++#define REG03_VALUE 0x465
++#define REG04_VALUE 0x476
++
++//Use CS pin control
++//#define X801_SPI_CS
++
++enum x801_reg_addr {
++	REG_00 = 0x00,
++	REG_01 = 0x01,
++	REG_02 = 0x02,
++	REG_03 = 0x03,
++	REG_04 = 0x04,
++	REG_05 = 0x05,
++	REG_06 = 0x06
++};
++
++struct reg02_status_stru {
++	u32 bit0 : 1;
++	u32 bit1 : 1;
++	u32 pll : 1;
++	u32 spi_enable : 1;
++	u32 bit_reserv : 28;
++};
++
++enum RSMC_power_type {
++	RSMC_POWER_UNUSED = 0,
++	RSMC_POWER_GPIO = 1,
++	RSMC_POWER_LDO = 2,
++	RSMC_POWER_INVALID_TYPE,
++};
++
++enum SPI_STATUS {
++	SPI_NORMAL = 0,
++	SPI_TRANS = 1,
++	SPI_RECV = 2,
++};
++
++struct smc_gpios {
++	u32 soc_pwr_gpio;
++	u32 soc_en_gpio;
++	u32 mcu_reset_gpio;
++	u32 tx_ant_gpio;
++	u32 rx_ant_gpio;
++	u32 pa_pwr_gpio;
++	u32 pa_enable_gpio;
++  	u32 rd_ls_gpio;
++	u32 cs_gpio;
++	u32 irq_gpio;
++	u32 vc1_ant_gpio;
++	u32 vc2_ant_gpio;
++	u32 vc3_ant_gpio;
++	u32 tt_bd_sel_gpio;
++	u32 vdet_sel_gpio;
++	u32 vc1_default_value;
++	u32 vc2_default_value;
++	u32 vc3_default_value;
++};
++
++struct smc_spi_config {
++	u32 max_speed_hz;
++	u16 mode;
++	u8 bits_per_word;
++	u8 bus_id;
++};
++
++struct smc_device {
++	char *ic_name;
++	char *dev_node_name;
++	struct spi_device *sdev;
++	struct smc_core_data *smc_core;
++	struct smc_gpios *gpios;
++	void *private_data;
++};
++
++struct rsmc_power_supply {
++	int use_count;
++	int type;
++	int gpio;
++	int ldo_value;
++	u32 tcxo_pwr_after_delay_ms;
++	struct regulator *regulator;
++};
++
++struct smc_core_data {
++	struct spi_transfer t;
++	struct spi_message msg;
++	u8 tx_buf[512];
++	u8 tx_buff[4];
++	u8 rx_buff[4];
++	struct spi_device *sdev;
++	struct smc_device *smc_dev;
++	struct device_node *smc_node;
++	struct smc_spi_config spi_config;
++	struct mutex spi_mutex;
++	atomic_t register_flag;
++	int irq;
++	struct smc_gpios gpios;
++	struct rsmc_power_supply rsmc_powers;
++	struct regulator *pa_power;
++};
++
++struct smc_core_data *smc_get_core_data_x801(void);
++int rsmc_register_dev_x801(struct smc_device *dev);
++int rsmc_unregister_dev_x801(struct smc_device *dev);
++int rsmc_spi_read_x801(unsigned char *data, unsigned int length);
++int rsmc_spi_write_x801(unsigned char *data, unsigned int length);
++int rsmc_spi_reg_read(u32 addr, u32 *value);
++int rsmc_spi_reg_write(u32 addr, u32 value);
++int rsmc_spi_set_min_speed(void);
++int rsmc_spi_set_max_speed(void);
++void rsmc_spi_cs_set(u32 control);
++int rsmc_spi_init_x801(void);
++void rsmc_spi_exit_x801(void);
++void rsmc_spi_irq_ctl_x801(bool ctl);
++
++extern volatile int is_pic_mode;
++
++#endif /* RSMC_SPI_DRV_H */
++
+diff --git a/drivers/rsmc/x801/rsmc_start_x801.c b/drivers/rsmc/x801/rsmc_start_x801.c
+new file mode 100644
+index 0000000..f98a34c
+--- /dev/null
++++ b/drivers/rsmc/x801/rsmc_start_x801.c
+@@ -0,0 +1,46 @@
++//#include <securec.h>
++
++//#include <cetc_platform/log/cetc_log.h>
++#include <linux/errno.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/kthread.h>
++#include <linux/list.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/netlink.h>
++#include <linux/of.h>
++#include <linux/printk.h>
++#include <linux/semaphore.h>
++#include <linux/skbuff.h>
++#include <linux/time.h>
++#include <linux/timer.h>
++#include <net/sock.h>
++#include <net/netlink.h>
++#include <uapi/linux/netlink.h>
++
++#include "rsmc_msg_loop_x801.h"
++
++#ifdef CETCLOG_TAG
++#undef CETCLOG_TAG
++#endif
++#define CETCLOG_TAG RSMC_START_X801
++
++
++int rsmc_start_x801(void)
++{
++	int ret;
++	printk(KERN_INFO"%s: enter", __func__);
++	ret = rsmc_init_x801();
++	if (ret != 0) {
++		printk(KERN_INFO"%s: enable success!", __func__);
++		return -EINVAL;
++	}
++	return 0;
++}
++
++void rsmc_stop_x801(void)
++{
++	printk(KERN_INFO"%s: enter", __func__);
++	rsmc_exit_x801();
++}
+diff --git a/drivers/rsmc/x801/rsmc_start_x801.h b/drivers/rsmc/x801/rsmc_start_x801.h
+new file mode 100644
+index 0000000..6f6d6cc
+--- /dev/null
++++ b/drivers/rsmc/x801/rsmc_start_x801.h
+@@ -0,0 +1,8 @@
++#ifndef RSMC_START_X801_H
++#define RSMC_START_X801_H
++
++int rsmc_start_x801(void);
++void rsmc_stop_x801(void);
++
++#endif /* RSMC_START_X801_H */
++
+diff --git a/drivers/rsmc/x801/rsmc_stdlib_s.c b/drivers/rsmc/x801/rsmc_stdlib_s.c
+new file mode 100644
+index 0000000..4cab882
+--- /dev/null
++++ b/drivers/rsmc/x801/rsmc_stdlib_s.c
+@@ -0,0 +1,104 @@
++
++#include "rsmc_stdlib_s.h"
++#include <linux/string.h>
++
++/*
++ * __SIZE_MAX__ value is depending on platform:
++ * Firmware Dongle: RAMSIZE (Dongle Specific Limit).
++ * LINUX NIC/Windows/MACOSX/Application: OS Native or
++ * 0xFFFFFFFFu if not defined.
++ */
++#ifndef SIZE_MAX
++#ifndef __SIZE_MAX__
++#define __SIZE_MAX__ 0xFFFFFFFFu
++#endif /* __SIZE_MAX__ */
++#define SIZE_MAX __SIZE_MAX__
++#endif /* SIZE_MAX */
++#define RSIZE_MAX (SIZE_MAX >> 1u)
++
++/*
++ * memcpy_s - secure memcpy
++ * dest : pointer to the object to copy to
++ * destsz : size of the destination buffer
++ * src : pointer to the object to copy from
++ * n : number of bytes to copy
++ * Return Value : zero on success and non-zero on error
++ * Also on error, if dest is not a null pointer and destsz not greater
++ * than RSIZE_MAX, writes destsz zero bytes into the dest object.
++ */
++int
++memcpy_s(void *dest, size_t destsz, const void *src, size_t n)
++{
++	int err = EOK;
++	char *d = dest;
++	const char *s = src;
++
++	if ((!d) || ((d + destsz) < d)) {
++		err = EBADARG;
++		goto exit;
++	}
++
++	if (destsz > RSIZE_MAX) {
++		err = EBADLEN;
++		goto exit;
++	}
++
++	if (destsz < n) {
++		memset(dest, 0, destsz);
++		err = EBADLEN;
++		goto exit;
++	}
++
++	if ((!s) || ((s + n) < s)) {
++		memset(dest, 0, destsz);
++		err = EBADARG;
++		goto exit;
++	}
++
++	/* overlap checking between dest and src */
++	if (!(((d + destsz) <= s) || (d >= (s + n)))) {
++		memset(dest, 0, destsz);
++		err = EBADARG;
++		goto exit;
++	}
++
++	//(void)memcpy(dest, src, n);
++	memcpy(dest, src, n);
++exit:
++	return err;
++}
++
++/*
++ * memset_s - secure memset
++ * dest : pointer to the object to be set
++ * destsz : size of the destination buffer
++ * c : byte value
++ * n : number of bytes to be set
++ * Return Value : zero on success and non-zero on error
++ * Also on error, if dest is not a null pointer and destsz not greater
++ * than RSIZE_MAX, writes destsz bytes with value c into the dest object.
++ */
++int
++memset_s(void *dest, size_t destsz, int c, size_t n)
++{
++	int err = EOK;
++	if ((!dest) || (((char *)dest + destsz) < (char *)dest)) {
++		err = EBADARG;
++		goto exit;
++	}
++
++	if (destsz > RSIZE_MAX) {
++		err = EBADLEN;
++		goto exit;
++	}
++
++	if (destsz < n) {
++		(void)memset(dest, c, destsz);
++		err = EBADLEN;
++		goto exit;
++	}
++
++	(void)memset(dest, c, n);
++exit:
++	return err;
++}
+diff --git a/drivers/rsmc/x801/rsmc_stdlib_s.h b/drivers/rsmc/x801/rsmc_stdlib_s.h
+new file mode 100644
+index 0000000..3b27580
+--- /dev/null
++++ b/drivers/rsmc/x801/rsmc_stdlib_s.h
+@@ -0,0 +1,75 @@
++#ifndef	_rsmc_stdlib_s_h_
++#define	_rsmc_stdlib_s_h_
++#include <linux/init.h>
++
++extern int memcpy_s(void *dest, size_t destsz, const void *src, size_t n);
++extern int memset_s(void *dest, size_t destsz, int c, size_t n);
++
++#define EOK				0	/* Success */
++#define EERROR			-1	/* Error generic */
++#define EBADARG			-2	/* Bad Argument */
++#define EBADOPTION			-3	/* Bad option */
++#define ENOTUP			-4	/* Not up */
++#define ENOTDOWN			-5	/* Not down */
++#define ENOTAP			-6	/* Not AP */
++#define ENOTSTA			-7	/* Not STA  */
++#define EBADKEYIDX			-8	/* BAD Key Index */
++#define ERADIOOFF 			-9	/* Radio Off */
++#define ENOTBANDLOCKED		-10	/* Not  band locked */
++#define ENOCLK			-11	/* No Clock */
++#define EBADRATESET			-12	/* BAD Rate valueset */
++#define EBADBAND			-13	/* BAD Band */
++#define EBUFTOOSHORT		-14	/* Buffer too short */
++#define EBUFTOOLONG			-15	/* Buffer too long */
++#define ENOTASSOCIATED		-17	/* Not Associated */
++#define EBADSSIDLEN			-18	/* Bad SSID len */
++#define EOUTOFRANGECHAN		-19	/* Out of Range Channel */
++#define EBADCHAN			-20	/* Bad Channel */
++#define EBADADDR			-21	/* Bad Address */
++#define ENORESOURCE			-22	/* Not Enough Resources */
++#define EUNSUPPORTED		-23	/* Unsupported */
++#define EBADLEN			-24	/* Bad length */
++#define ENOTREADY			-25	/* Not Ready */
++#define EEPERM			-26	/* Not Permitted */
++#define EASSOCIATED			-28	/* Associated */
++#define ENOTFOUND			-30	/* Not Found */
++#define EWME_NOT_ENABLED		-31	/* WME Not Enabled */
++#define ETSPEC_NOTFOUND		-32	/* TSPEC Not Found */
++#define EACM_NOTSUPPORTED		-33	/* ACM Not Supported */
++#define ENOT_WME_ASSOCIATION	-34	/* Not WME Association */
++#define ESDIO_ERROR			-35	/* SDIO Bus Error */
++#define EDONGLE_DOWN		-36	/* Dongle Not Accessible */
++#define EVERSION			-37 	/* Incorrect version */
++#define ETXFAIL			-38 	/* TX failure */
++#define ERXFAIL			-39	/* RX failure */
++#define ENODEVICE			-40 	/* Device not present */
++#define ENMODE_DISABLED		-41 	/* NMODE disabled */
++#define EHOFFLOAD_RESIDENT		-42	/* offload resident */
++#define ESCANREJECT			-43 	/* reject scan request */
++#define EUSAGE_ERROR                -44     /* WLCMD usage error */
++#define EIOCTL_ERROR                -45     /* WLCMD ioctl error */
++#define ESERIAL_PORT_ERR            -46     /* RWL serial port error */
++#define EDISABLED			-47     /* Disabled in this build */
++#define EDECERR				-48		/* Decrypt error */
++#define EENCERR				-49		/* Encrypt error */
++#define EMICERR				-50		/* Integrity/MIC error */
++#define EREPLAY				-51		/* Replay */
++#define EIE_NOTFOUND		-52		/* IE not found */
++#define EDATA_NOTFOUND		-53		/* Complete data not found in buffer */
++#define ENOT_GC			-54     /* expecting a group client */
++#define EPRS_REQ_FAILED		-55     /* GC presence req failed to sent */
++#define ENO_P2P_SE			-56      /* Could not find P2P-Subelement */
++#define ENOA_PND			-57      /* NoA pending, CB shuld be NULL */
++#define EFRAG_Q_FAILED		-58      /* queueing 80211 frag failedi */
++#define EGET_AF_FAILED		-59      /* Get p2p AF pkt failed */
++#define EMSCH_NOTREADY		-60		/* scheduler not ready */
++#define EIOV_LAST_CMD		-61		/* last batched iov sub-command */
++#define EMINIPMU_CAL_FAIL		-62		/* MiniPMU cal failed */
++#define ERCAL_FAIL			-63		/* Rcal failed */
++#define ELPF_RCCAL_FAIL		-64		/* RCCAL failed */
++#define EDACBUF_RCCAL_FAIL		-65		/* RCCAL failed */
++#define EVCOCAL_FAIL		-66		/* VCOCAL failed */
++#define EBANDLOCKED			-67	/* interface is restricted to a band */
++#define EDNGL_DEVRESET		-68	/* dongle re-attach during DEVRESET */
++
++#endif
+\ No newline at end of file

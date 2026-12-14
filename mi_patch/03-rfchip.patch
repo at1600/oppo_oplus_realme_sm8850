@@ -1,0 +1,1590 @@
+diff --git a/drivers/rfchip/Kconfig b/drivers/rfchip/Kconfig
+new file mode 100644
+index 0000000..640925f
+--- /dev/null
++++ b/drivers/rfchip/Kconfig
+@@ -0,0 +1,14 @@
++# SPDX-License-Identifier: GPL-2.0
++#
++# Rfchip T1/T2 device configuration
++#
++
++menu "GPIO devices"
++
++config MI_T1_CHIP
++	tristate "Mi T1 chip"
++	default n
++	help
++    This adds support for Mi T1 chip.
++
++endmenu
+diff --git a/drivers/rfchip/Makefile b/drivers/rfchip/Makefile
+new file mode 100644
+index 0000000..fa62ef8
+--- /dev/null
++++ b/drivers/rfchip/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0
++obj-y += jtag/
++obj-y += gpio-mi-t1.o
+diff --git a/drivers/rfchip/gpio-mi-t1.c b/drivers/rfchip/gpio-mi-t1.c
+new file mode 100644
+index 0000000..1efe7d0
+--- /dev/null
++++ b/drivers/rfchip/gpio-mi-t1.c
+@@ -0,0 +1,887 @@
++
++#include <linux/device.h>
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/wait.h>
++#include <linux/types.h>
++#include <linux/device.h>
++#include <linux/gpio.h>
++#include <linux/of.h>
++#include <linux/of_gpio.h>
++#include <linux/gpio/consumer.h>
++#include <linux/of_address.h>
++#include <linux/of_device.h>
++#include <linux/platform_device.h>
++#include <linux/poll.h>
++#include <linux/slab.h>
++#include <linux/pm_wakeirq.h>
++#include <linux/irq.h>
++#include <linux/interrupt.h>
++#include <linux/regulator/consumer.h>
++#include <linux/ioctl.h>
++#include <linux/cdev.h>
++#include <linux/fs.h>
++#include <linux/device.h>
++#include <linux/uaccess.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/ktime.h>
++#include <linux/notifier.h>
++#include <linux/remoteproc/qcom_rproc.h>
++#include <linux/kthread.h> 
++#include <linux/atomic.h>
++
++#define MI_T1_GPIO_COUNT_MAX 12
++static int MI_T1_GPIO_COUNT = 12;//default for N1
++static int FIRST_GPIO_ID = 0;
++static bool b_legacy_drv = true;
++#define MI_T1_MODE_MSK (S_IRUSR|S_IWUSR|S_IRGRP|S_IWGRP|S_IROTH)	/*664*/
++#define MI_T1_GPIO_PROC_NAME "modem_t1_gpio_ctrl"
++extern bool __clk_is_enabled(struct clk *clk);
++static bool clk_reg = false;
++//T2 modem crah recover add
++static bool t2_reg_enable = false;
++static ssize_t gpio_mi_t1_set_general(struct device *device, int gpio_type, const char *buf, size_t count);
++//T2 modem crah recover add
++
++int gpio_defalut_value[12] = {0,0,0,0,0,0,0,0,0,0,0,0};
++int gpio_defalut_value_t2[11] = {0,0,1,0,0,0,0,0,0,0,1};
++enum {
++	MI_T1_GPIO_SATELLITE_CTL = 0,
++	MI_T1_GPIO_WWAN_WLAN_1,
++	MI_T1_GPIO_WWAN_WLAN_2,
++	MI_ANT_GPIO_QM13111,
++};
++static const char * const mi_t1_gpio_names_legacy[] = {
++	"gpio-satellite-ctl",
++	"gpio-wwan-wlan-1",
++	"gpio-wwan-wlan-2",
++	"gpio-qm13111",
++};
++static const char * const mi_t1_gpio_names[] = {
++	"mi-t1-gpio-1",
++	"mi-t1-gpio-2",
++	"mi-t1-gpio-3",
++	"mi-t1-gpio-4",
++	"mi-t1-gpio-5",
++	"mi-t1-gpio-6",
++	"mi-t1-gpio-7",
++	"mi-t1-gpio-8",
++	"mi-t1-gpio-9",
++	"mi-t1-gpio-10",
++	"mi-t1-gpio-11",
++	"mi-t1-gpio-12",
++};
++struct gpio_data {
++	int irq;
++	int gpio_num;
++	int gpio_status;
++	int gpio_offset_num;
++};
++struct mi_t1_gpio_data {
++	struct device *dev;
++	struct mutex lock;	/* To set/get exported values in sysfs */
++	struct gpio_data *data;
++	/*char dev related data */
++	char *driver_name;
++	dev_t mi_t1_major;
++	struct class *mi_t1_class;
++	struct device *chardev;
++	struct cdev cdev;
++	struct clk *clk;
++	struct notifier_block nb;
++	void *notifier;
++	struct task_struct *vctrl2_thread;
++	atomic_t vctrl2_event;
++	wait_queue_head_t vctrl2_waitq;
++};
++#define MINOR_NUMBER_COUNT 1
++#define MI_T1_IOCTL_MAGIC 'y'
++#define MI_T1_IOCTL_GPIO_SATELLITE_CTL_SET		_IOWR(MI_T1_IOCTL_MAGIC, 0, int)
++#define MI_T1_IOCTL_GPIO_WWAN_WLAN_1_SET		_IOWR(MI_T1_IOCTL_MAGIC, 1, int)
++#define MI_T1_IOCTL_GPIO_WWAN_WLAN_2_SET		_IOWR(MI_T1_IOCTL_MAGIC, 2, int)
++#define MI_T1_IOCTL_GPIO_SATELLITE_CTL_GET		_IOWR(MI_T1_IOCTL_MAGIC, 3, int)
++#define MI_T1_IOCTL_GPIO_WWAN_WLAN_1_GET		_IOWR(MI_T1_IOCTL_MAGIC, 4, int)
++#define MI_T1_IOCTL_GPIO_WWAN_WLAN_2_GET		_IOWR(MI_T1_IOCTL_MAGIC, 5, int)
++#define MI_T1_IOCTL_GPIO_QM13111_SET		    _IOWR(MI_T1_IOCTL_MAGIC, 6, int)
++#define MI_T1_IOCTL_GPIO_QM13111_GET		    _IOWR(MI_T1_IOCTL_MAGIC, 7, int)
++
++static int mi_t1_modem_notify(struct notifier_block *nb, unsigned long action, void *data)
++{
++	struct mi_t1_gpio_data *mi_t1_data = container_of(nb, struct mi_t1_gpio_data, nb);
++	struct qcom_ssr_notify_data *notify_data = data;
++	struct device *dev = mi_t1_data->dev;
++	switch (action) {
++	case QCOM_SSR_BEFORE_POWERUP:
++		dev_info(dev, "QCOM_SSR_BEFORE_POWERUP\n");
++		break;
++	case QCOM_SSR_AFTER_POWERUP:
++		dev_info(dev, "QCOM_SSR_AFTER_POWERUP\n");
++		if (t2_reg_enable) {
++		atomic_set(&mi_t1_data->vctrl2_event, 1);
++		wake_up(&mi_t1_data->vctrl2_waitq);
++		dev_info(dev, "T2 Exit Modem recover mode\n");
++		}
++		else {
++			dev_info(dev, "do not Modem recover mode\n");
++		}
++		break;
++	case QCOM_SSR_BEFORE_SHUTDOWN:
++		dev_info(dev, "QCOM_SSR_BEFORE_SHUTDOWN %s \n", notify_data->crashed ? "crashed" : "stopping");
++		if (t2_reg_enable) {
++			dev_info(dev, "Enter T2 Modem recover mode\n");
++			char t2_default_value[] = "0000000000";
++			const char *t2_vctr2_high = "1";
++  			for (int i = 0; i < 10; i++) {
++			 gpio_mi_t1_set_general(mi_t1_data->dev, i, &t2_default_value[i], 1);
++			}
++			gpio_mi_t1_set_general(mi_t1_data->dev, 2, t2_vctr2_high, 1);
++		}
++		else {
++			dev_info(dev, "do not Modem recover mode\n");
++		}
++		break;
++	case QCOM_SSR_AFTER_SHUTDOWN:
++		dev_info(dev, "QCOM_SSR_AFTER_SHUTDOWN\n");
++		break;
++	default:
++		dev_err(dev, "received unrecognized event %lu\n", action);
++		break;
++	}
++	return NOTIFY_OK;
++}
++
++int mi_t1_modem_config(struct mi_t1_gpio_data *mi_t1_data)
++{
++	void *notifier;
++
++	dev_dbg(mi_t1_data->dev, "%s, enter\n", __func__);
++
++	mi_t1_data->nb.notifier_call = mi_t1_modem_notify;
++
++	notifier = qcom_register_ssr_notifier("mpss", &mi_t1_data->nb);
++	if (IS_ERR(notifier))
++		return PTR_ERR(notifier);
++
++	mi_t1_data->notifier = notifier;
++
++	return 0;
++}
++
++void mi_t1_modem_deconfig(struct mi_t1_gpio_data *mi_t1_data)
++{
++	struct device *dev = mi_t1_data->dev;
++	int ret;
++
++	dev_dbg(dev, "%s, enter\n", __func__);
++
++	ret = qcom_unregister_ssr_notifier(mi_t1_data->notifier, &mi_t1_data->nb);
++	if (ret)
++		dev_err(dev, "error %d unregistering notifier", ret);
++
++	mi_t1_data->notifier = NULL;
++	memset(&mi_t1_data->nb, 0, sizeof(mi_t1_data->nb));
++}
++
++static int vctrl2_thread_func(void *data)
++{
++    struct mi_t1_gpio_data *mi_t1_data = data;
++    while (!kthread_should_stop()) {
++        wait_event_interruptible(mi_t1_data->vctrl2_waitq,
++            atomic_read(&mi_t1_data->vctrl2_event) || kthread_should_stop());
++        if (kthread_should_stop())
++            break;
++
++        atomic_set(&mi_t1_data->vctrl2_event, 0);
++        ssleep(10);
++        const char *t2_vctr2_low = "0";
++        gpio_mi_t1_set_general(mi_t1_data->dev, 2, t2_vctr2_low, 1);
++        dev_info(mi_t1_data->dev, "vctrl2_thread_func set t2_vctr2_low\n");
++        }
++    return 0;
++}
++
++static ssize_t gpio_mi_t1_set_general(struct device *device, int gpio_type, const char *buf, size_t count)
++{
++	int rc = -1;
++	int gpio = 0;
++	struct mi_t1_gpio_data *mi_t1_data;
++	
++	mi_t1_data = dev_get_drvdata(device);
++	gpio = mi_t1_data->data[gpio_type].gpio_num;
++
++	mutex_lock(&mi_t1_data->lock);
++	if (!strncmp(buf, "1", strlen("1"))) {
++		if (gpio_is_valid(gpio)) {
++			rc = gpio_direction_output(gpio, 1);
++			if (rc) {
++				dev_err(device, "mi_t1 %s: fail to set gpio %d !\n", __func__, gpio);
++				goto unlock_ret;
++			}
++		} else {
++			dev_err(device, "mi_t1 %s: unable to get gpio %d!\n", __func__, gpio);
++		}
++	} 
++	else if (!strncmp(buf, "0", strlen("0"))) {
++		if (gpio_is_valid(gpio)) {
++			rc = gpio_direction_output(gpio, 0);
++			if (rc) {
++				dev_err(device, "mi_t1 %s: fail to set gpio %d !\n", __func__, gpio);
++				goto unlock_ret;
++			}
++		} else {
++			dev_err(device, "mi_t1 %s: unable to get gpio %d!\n", __func__, gpio);
++		}
++	} 
++	else 
++	{
++		rc = -EINVAL;
++		dev_err(device, "mi_t1 %s: invalid input %s!only 0 or 1 is valid.\n", __func__, buf);
++	}
++unlock_ret:
++	mutex_unlock(&mi_t1_data->lock);
++	dev_info(device, "%s, gpio[%d] set, rc [%d], buf = %s\n", __func__, mi_t1_data->data[gpio_type].gpio_offset_num, rc, buf);
++	return count;
++}
++static ssize_t gpio_mi_t1_get_general(struct device *device, int gpio_type, char *buf)
++{
++	int value = -1;
++	int gpio = 0;
++	struct mi_t1_gpio_data *mi_t1_data;
++	mi_t1_data = dev_get_drvdata(device);
++	mutex_lock(&mi_t1_data->lock);
++	gpio = mi_t1_data->data[gpio_type].gpio_num;
++	if (gpio_is_valid(gpio)) {
++		value = gpio_get_value(gpio);
++	} else {
++		dev_err(device, "mi_t1 %s: unable to get gpio %d!\n", __func__, gpio);
++	}
++	mutex_unlock(&mi_t1_data->lock);
++	dev_info(device, "%s, gpio_type [%d] get, value [%d]\n", __func__, gpio_type, value);
++	return sysfs_emit(buf, "%d\n", value);
++}
++static int gpio_mi_t1_request_gpio(struct platform_device *pdev, 
++	struct mi_t1_gpio_data * mi_t1_data, 
++	const char* gpio_name, int idx)
++{
++	int ret = 0;
++	int gpio_num = -1;
++	struct device *dev = &pdev->dev;
++	struct device_node *np = dev->of_node;
++	static int gpio_offset = 0;
++	if(idx == -1) {
++		dev_err(dev, "Invalid gpio config name: %s",gpio_name);
++		return -1;
++	}
++	gpio_num = of_get_named_gpio(np, gpio_name, 0);
++	if (gpio_num < 0) {
++		dev_err(dev, "Failed to get gpio %s, error: %d.\n", gpio_name, gpio_num);
++	}
++
++	if (t2_reg_enable) {
++		ret = gpio_direction_output(gpio_num, gpio_defalut_value_t2[idx]);
++		dev_info(dev, "mi_t2_gpio %s, gpio_value =%d\n", gpio_name, gpio_defalut_value_t2[idx]);
++		
++	} else {
++		ret = gpio_direction_output(gpio_num, gpio_defalut_value[idx]);
++		dev_info(dev, "mi_t1_gpio %s, gpio_value =%d\n", gpio_name, gpio_defalut_value[idx]);
++	}
++
++	if (ret) {
++		dev_err(dev, "fail to set gpio %s !\n",gpio_name);
++	}
++    if(idx == 0) {
++	   	gpio_offset = gpio_num - FIRST_GPIO_ID;
++    }
++    mi_t1_data->data[idx].gpio_offset_num = gpio_num-gpio_offset;
++	ret = devm_gpio_request(dev, gpio_num, gpio_name);
++	if (ret) {
++		dev_err(dev, "Request gpio failed %s, error: %d.\n",  gpio_name, gpio_num);
++		return ret;
++	}
++	dev_info(dev, "mi_t1_gpio %s, #%u. offset=%u\n", gpio_name, gpio_num,mi_t1_data->data[idx].gpio_offset_num);
++	mi_t1_data->data[idx].gpio_num = gpio_num;
++	return ret;
++}
++static int mi_t1_gpio_open(struct inode *inode, struct file *file)
++{
++	int ret = 0;
++	struct mi_t1_gpio_data *mi_t1_data = container_of(inode->i_cdev,
++						struct mi_t1_gpio_data,
++						cdev);
++	struct device *dev = mi_t1_data->chardev;
++	dev_dbg(dev,"Inside %s\n", __func__);
++	get_device(dev);
++	return ret;
++}
++static int mi_t1_gpio_release(struct inode *inode, struct file *file)
++{
++	struct mi_t1_gpio_data *mi_t1_data = container_of(inode->i_cdev,
++						struct mi_t1_gpio_data,
++						cdev);
++	struct device *dev = mi_t1_data->chardev;
++	dev_dbg(dev,"Inside %s\n", __func__);
++	put_device(dev);
++	return 0;
++}
++static ssize_t gpio_mi_t1_get_satellite_ctl(struct device *device,
++		struct device_attribute *attr, char *buf)
++{
++	return gpio_mi_t1_get_general(device, MI_T1_GPIO_SATELLITE_CTL, buf);
++}
++static ssize_t gpio_mi_t1_set_satellite_ctl(struct device *device,
++                              struct device_attribute *attr,
++                              const char *buf, size_t count)
++{
++	return gpio_mi_t1_set_general(device, MI_T1_GPIO_SATELLITE_CTL, buf, count);
++}
++static DEVICE_ATTR(satellite_ctl, MI_T1_MODE_MSK, gpio_mi_t1_get_satellite_ctl, gpio_mi_t1_set_satellite_ctl);
++static ssize_t gpio_mi_t1_get_wwan_wlan_1(struct device *device,
++		struct device_attribute *attr, char *buf)
++{
++	return gpio_mi_t1_get_general(device, MI_T1_GPIO_WWAN_WLAN_1, buf);
++}
++static ssize_t gpio_mi_t1_set_wwan_wlan_1(struct device *device,
++                              struct device_attribute *attr,
++                              const char *buf, size_t count)
++{
++	return gpio_mi_t1_set_general(device, MI_T1_GPIO_WWAN_WLAN_1, buf, count);
++}
++static DEVICE_ATTR(wwan_wlan_1, MI_T1_MODE_MSK, gpio_mi_t1_get_wwan_wlan_1, gpio_mi_t1_set_wwan_wlan_1);
++static ssize_t gpio_mi_t1_get_wwan_wlan_2(struct device *device,
++		struct device_attribute *attr, char *buf)
++{
++	return gpio_mi_t1_get_general(device, MI_T1_GPIO_WWAN_WLAN_2, buf);
++}
++static ssize_t gpio_mi_t1_set_wwan_wlan_2(struct device *device,
++                              struct device_attribute *attr,
++                              const char *buf, size_t count)
++{
++	return gpio_mi_t1_set_general(device, MI_T1_GPIO_WWAN_WLAN_2, buf, count);
++}
++static DEVICE_ATTR(wwan_wlan_2, MI_T1_MODE_MSK, gpio_mi_t1_get_wwan_wlan_2, gpio_mi_t1_set_wwan_wlan_2);
++static ssize_t gpio_mi_t1_get_qm13111(struct device *device,
++		struct device_attribute *attr, char *buf)
++{
++	return gpio_mi_t1_get_general(device, MI_ANT_GPIO_QM13111, buf);
++}
++static ssize_t gpio_mi_t1_set_qm13111(struct device *device,
++                              struct device_attribute *attr,
++                              const char *buf, size_t count)
++{
++	return gpio_mi_t1_set_general(device, MI_ANT_GPIO_QM13111, buf, count);
++}
++static DEVICE_ATTR(qm13111_ctl, MI_T1_MODE_MSK, gpio_mi_t1_get_qm13111, gpio_mi_t1_set_qm13111);
++static struct attribute *attributes[] = {
++	&dev_attr_satellite_ctl.attr,
++	&dev_attr_wwan_wlan_1.attr,
++	&dev_attr_wwan_wlan_2.attr,
++	&dev_attr_qm13111_ctl.attr,
++	NULL
++};
++static const struct attribute_group attribute_group = {
++	.attrs = attributes,
++};
++static long mi_t1_gpio_ioctl(struct file *file, unsigned int ioctl_num,
++				unsigned long __user ioctl_param)
++{
++	int ret = 0;
++	void __user *argp = (void __user *)ioctl_param;
++	int __user *p = argp;
++	int gpio_num;
++	int gpio_value = 0;
++	struct mi_t1_gpio_data *mi_t1_data =
++			container_of(file->f_inode->i_cdev, struct mi_t1_gpio_data, cdev);
++	pr_info("%s ioctl num %u\n", __func__, ioctl_num);
++	switch (ioctl_num) {
++	case MI_T1_IOCTL_GPIO_SATELLITE_CTL_SET:
++		pr_info("mi_t1 MI_T1_IOCTL_GPIO_SATELLITE_CTL_SET !\n");
++		get_user(gpio_value, p);
++		if(!(mi_t1_data->data))
++			break;
++		gpio_num = mi_t1_data->data[MI_T1_GPIO_SATELLITE_CTL].gpio_num;
++		if (gpio_is_valid(gpio_num)) {
++			ret = gpio_direction_output(gpio_num, gpio_value);
++			if (ret) {
++				pr_info("mi_t1 %s: fail to set gpio %d !\n", __func__, gpio_num);
++			}
++		} else {
++			pr_info("mi_t1 %s: unable to get gpio %d!\n", __func__, gpio_num);
++		}
++		break;
++	case MI_T1_IOCTL_GPIO_WWAN_WLAN_1_SET:
++		pr_info("mi_t1 MI_T1_IOCTL_GPIO_WWAN_WLAN_1_SET !\n");
++		get_user(gpio_value, p);
++		if(!(mi_t1_data->data))
++			break;
++		gpio_num = mi_t1_data->data[MI_T1_GPIO_WWAN_WLAN_1].gpio_num;
++		if (gpio_is_valid(gpio_num)) {
++			ret = gpio_direction_output(gpio_num, gpio_value);
++			if (ret) {
++				pr_info("mi_t1 %s: fail to set gpio %d !\n", __func__, gpio_num);
++			}
++		} else {
++			pr_info("mi_t1 %s: unable to get gpio %d!\n", __func__, gpio_num);
++		}
++		break;
++	case MI_T1_IOCTL_GPIO_WWAN_WLAN_2_SET:
++		pr_info("mi_t1 MI_T1_IOCTL_GPIO_WWAN_WLAN_2_SET !\n");
++		get_user(gpio_value, p);
++		if(!(mi_t1_data->data))
++			break;
++		gpio_num = mi_t1_data->data[MI_T1_GPIO_WWAN_WLAN_2].gpio_num;
++		if (gpio_is_valid(gpio_num)) {
++			ret = gpio_direction_output(gpio_num, gpio_value);
++			if (ret) {
++				pr_info("mi_t1 %s: fail to set gpio %d !\n", __func__, gpio_num);
++			}
++		} else {
++			pr_info("mi_t1 %s: unable to get gpio %d!\n", __func__, gpio_num);
++		}
++		break;
++	case MI_T1_IOCTL_GPIO_SATELLITE_CTL_GET:
++		pr_info("mi_t1 MI_T1_IOCTL_GPIO_SATELLITE_CTL_GET !\n");
++		if(!(mi_t1_data->data))
++			break;
++		gpio_num = mi_t1_data->data[MI_T1_GPIO_SATELLITE_CTL].gpio_num;
++		if (gpio_is_valid(gpio_num)) {
++			gpio_value = gpio_get_value(gpio_num);
++			put_user(gpio_value, p);
++		} else {
++			pr_info("mi_t1 %s: unable to read gpio %d!\n", __func__, gpio_num);
++		}
++		break;
++	case MI_T1_IOCTL_GPIO_WWAN_WLAN_1_GET:
++		pr_info("mi_t1 MI_T1_IOCTL_GPIO_WWAN_WLAN_1_GET !\n");
++		if(!(mi_t1_data->data))
++			break;
++		gpio_num = mi_t1_data->data[MI_T1_GPIO_WWAN_WLAN_1].gpio_num;
++		if (gpio_is_valid(gpio_num)) {
++			gpio_value = gpio_get_value(gpio_num);
++			put_user(gpio_value, p);
++		} else {
++			pr_info("mi_t1 %s: unable to read gpio %d!\n", __func__, gpio_num);
++		}
++		break;
++	case MI_T1_IOCTL_GPIO_WWAN_WLAN_2_GET:
++		pr_info("mi_t1 MI_T1_IOCTL_GPIO_WWAN_WLAN_1_GET !\n");
++		if(!(mi_t1_data->data))
++			break;
++		gpio_num = mi_t1_data->data[MI_T1_GPIO_WWAN_WLAN_2].gpio_num;
++		if (gpio_is_valid(gpio_num)) {
++			gpio_value = gpio_get_value(gpio_num);
++			put_user(gpio_value, p);
++		} else {
++			pr_info("mi_t1 %s: unable to read gpio %d!\n", __func__, gpio_num);
++		}
++		break;
++    case MI_T1_IOCTL_GPIO_QM13111_SET:
++		pr_info("mi_t1 MI_T1_IOCTL_GPIO_QM13111_SET !\n");
++		get_user(gpio_value, p);
++		if(!(mi_t1_data->data))
++			break;
++		gpio_num = mi_t1_data->data[MI_ANT_GPIO_QM13111].gpio_num;
++		if (gpio_is_valid(gpio_num)) {
++			ret = gpio_direction_output(gpio_num, gpio_value);
++			if (ret) {
++				pr_info("mi_t1 %s: fail to set gpio %d !\n", __func__, gpio_num);
++			}
++		} else {
++			pr_info("mi_t1 %s: unable to get gpio %d!\n", __func__, gpio_num);
++		}
++		break;
++    case MI_T1_IOCTL_GPIO_QM13111_GET:
++		pr_info("mi_t1 MI_T1_IOCTL_GPIO_QM13111_GET !\n");
++		if(!(mi_t1_data->data))
++			break;
++		gpio_num = mi_t1_data->data[MI_ANT_GPIO_QM13111].gpio_num;
++		if (gpio_is_valid(gpio_num)) {
++			gpio_value = gpio_get_value(gpio_num);
++			put_user(gpio_value, p);
++		} else {
++			pr_info("mi_t1 %s: unable to read gpio %d!\n", __func__, gpio_num);
++		}
++		break;
++	default:
++		pr_err("%s Entered default. Invalid ioctl num %u",
++			__func__, ioctl_num);
++		ret = -EINVAL;
++		break;
++	}
++	return ret;
++}
++static  struct file_operations mi_t1_gpio_fops = {
++	.owner = THIS_MODULE,
++	.open = mi_t1_gpio_open,
++	.release = mi_t1_gpio_release,
++};
++static int set_clk(struct device *dev, int clk_value) {
++	int ret = 0;
++    int clk_state = clk_value;
++    struct mi_t1_gpio_data *mi_t1_data;
++	dev_dbg(dev,"%s  enter\n", __func__);
++    if (!dev) {
++        dev_err(dev,"%s: Invalid parameter\n", __func__);
++        return -EINVAL;
++    }
++    mi_t1_data = dev_get_drvdata(dev);
++    if (!mi_t1_data) {
++        dev_err(dev,"%s: Failed to get device data\n", __func__);
++        return -ENODEV;
++    }
++    if (clk_state && !__clk_is_enabled(mi_t1_data->clk)) {
++        ret = clk_prepare_enable(mi_t1_data->clk);
++        if (ret) {
++            dev_err(dev,"%s: Failed to enable clk: %d\n", __func__, ret);
++            return ret;
++        }
++        pr_info("%s: Successfully enabled clk\n", __func__);
++    } else if (!clk_state && __clk_is_enabled(mi_t1_data->clk)) {
++        clk_disable_unprepare(mi_t1_data->clk);
++        dev_info(dev,"%s: Successfully disabled clk\n", __func__);
++    } else {
++        dev_info(dev,"%s: Clk is already in the undesired state\n", __func__);
++    }
++    return ret;
++}
++ssize_t t1_gpio_write(struct file *file,const char __user *buffer,size_t count,loff_t *ops)
++{
++	unsigned char config[MI_T1_GPIO_COUNT_MAX+1];
++	char clk_config[256] = {0};
++	int i = 0;
++	struct mi_t1_gpio_data *mi_t1_data = NULL;
++	mi_t1_data = (struct mi_t1_gpio_data *) file_inode(file)->i_private;
++	if(mi_t1_data == NULL)
++	{
++		pr_err("%s  failed.  data = null", __func__);
++		return 0;
++	}
++	if(count <= 0) {
++		pr_err("%s  failed. support count: %d : write count:%zu", __func__, MI_T1_GPIO_COUNT,count);
++		return -EINVAL;
++	}
++	if (clk_reg) {
++		if (count > sizeof(clk_config)) {
++			return -EINVAL;
++		}
++		if (copy_from_user(clk_config, buffer, count)) {
++        	return -EFAULT;
++    	}
++		pr_info("%s  clk_config= %s\n", __func__, clk_config);
++		if (strncmp(clk_config, "ON", 2) == 0) {
++			pr_info("%s  enter clk enable\n", __func__);
++			set_clk(mi_t1_data->dev, 1);
++			return count;
++    	} else if (strncmp(clk_config, "OFF", 3) == 0) {
++			pr_info("%s enter clk disable\n", __func__);
++			set_clk(mi_t1_data->dev, 0);
++			return count;
++    	} else {
++        	printk(KERN_INFO "Invalid input clk set\n");
++    	}
++	}
++	memset(config,0xff,MI_T1_GPIO_COUNT_MAX);
++
++	pr_info("%s  count = %zu\n", __func__, count);
++
++	size_t gpio_count = (count > MI_T1_GPIO_COUNT) ? MI_T1_GPIO_COUNT : count;
++	if (copy_from_user(config, buffer, gpio_count)) {
++		return -EFAULT;
++	}
++	config[gpio_count] = '\0'; 
++
++	dev_info(mi_t1_data->dev,"%s  config[0]= 0x%x\n", __func__, config[0]);
++	for(i=0;i<MI_T1_GPIO_COUNT;i++)
++	{
++		if(config[i] != 0xff)
++		{
++			gpio_mi_t1_set_general(mi_t1_data->dev, i, config+i, 1);
++		}
++	}
++	if (t2_reg_enable) {
++		//const char *t2_vctr2_low = "0";
++		const char *t2_vctr2_high = "1";
++		if ((!strncmp(config, "1000110100", 10)) || (!strncmp(config, "1000110000", 10))
++		 || (!strncmp(config, "1000111100", 10)) || (!strncmp(config, "1000111000", 10))) {
++		    gpio_mi_t1_set_general(mi_t1_data->dev, 2, t2_vctr2_high, 1);
++		}
++		else {
++		    //gpio_mi_t1_set_general(mi_t1_data->dev, 2, t2_vctr2_high, 1);
++		    //udelay(100);
++		    //gpio_mi_t1_set_general(mi_t1_data->dev, 2, t2_vctr2_low, 1);
++		    dev_info(mi_t1_data->dev,"do nothing\n");
++		}	
++	}
++	return count;
++}
++static int gpio_t1_get_state(struct device *device, int gpio_type, char *buf)
++{
++	int value = -1;
++	int gpio = 0;
++	struct mi_t1_gpio_data *mi_t1_data;
++	mi_t1_data = dev_get_drvdata(device);
++	mutex_lock(&mi_t1_data->lock);
++	gpio = mi_t1_data->data[gpio_type].gpio_num;
++	if (gpio_is_valid(gpio)) {
++		value = gpio_get_value(gpio);
++	} else {
++		dev_err(device, "mi_t1 %s: unable to get gpio %d!\n", __func__, gpio);
++	}
++	mutex_unlock(&mi_t1_data->lock);
++	dev_info(device, "%s, gpio_type [%d] get, value [%d]\n", __func__, gpio_type, value);
++	*buf = (char)value;
++	return mi_t1_data->data[gpio_type].gpio_offset_num;
++}
++static int t1_gpio_show(struct seq_file *m, void *v)
++{
++	int i = 0,gpio=0;
++	char config[4];
++	struct mi_t1_gpio_data *mi_t1_data =(struct mi_t1_gpio_data *) m->private;;
++	seq_printf(m, "GPIO cout=%d : \n",MI_T1_GPIO_COUNT);
++#if 1
++	for(i=0;i<MI_T1_GPIO_COUNT;i++)
++	{
++		gpio=gpio_t1_get_state(mi_t1_data->dev,i,config);
++		seq_printf(m, "GPIO-%d state=%d \n",gpio,config[0]);
++	}
++#endif
++	return 0;
++}
++static int t1_gpio_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, t1_gpio_show, file_inode(file)->i_private);
++}
++static struct proc_ops   t1_gpio_fops = {
++	.proc_open	= t1_gpio_open,
++	.proc_read	= seq_read,
++	.proc_lseek	= seq_lseek,
++	.proc_release	= single_release,
++	.proc_write	= t1_gpio_write,
++};
++static int gpio_mi_t1_reg_chrdev(struct mi_t1_gpio_data * mi_t1_data)
++{
++	int ret = 0;
++	mi_t1_data->driver_name = "mi_t1_chip";
++	ret = alloc_chrdev_region(&mi_t1_data->mi_t1_major, 0,
++				MINOR_NUMBER_COUNT, mi_t1_data->driver_name);
++	if (ret < 0) {
++		pr_err("%s alloc_chr_dev_region failed ret : %d\n",
++			__func__, ret);
++		return ret;
++	}
++	pr_info("%s major number %d", __func__, MAJOR(mi_t1_data->mi_t1_major));
++	mi_t1_data->mi_t1_class = class_create(mi_t1_data->driver_name);
++	if (IS_ERR(mi_t1_data->mi_t1_class)) {
++		ret = PTR_ERR(mi_t1_data->mi_t1_class);
++		pr_err("%s class create failed. ret : %d", __func__, ret);
++		goto err_class;
++	}
++	mi_t1_data->chardev = device_create(mi_t1_data->mi_t1_class, NULL,
++				mi_t1_data->mi_t1_major, NULL,
++				mi_t1_data->driver_name);
++	if (IS_ERR(mi_t1_data->chardev)) {
++		ret = PTR_ERR(mi_t1_data->chardev);
++		pr_err("%s device create failed ret : %d\n", __func__, ret);
++		goto err_device;
++	}
++	cdev_init(&mi_t1_data->cdev, &mi_t1_gpio_fops);
++	ret = cdev_add(&mi_t1_data->cdev, mi_t1_data->mi_t1_major, 1);
++	if (ret) {
++		pr_err("%s cdev add failed, ret : %d\n", __func__, ret);
++		goto err_cdev;
++	}
++	return ret;
++err_cdev:
++	device_destroy(mi_t1_data->mi_t1_class, mi_t1_data->mi_t1_major);
++err_device:
++	class_destroy(mi_t1_data->mi_t1_class);
++err_class:
++	unregister_chrdev_region(0, MINOR_NUMBER_COUNT);
++	return ret;
++}
++static int gpio_mi_t1_probe(struct platform_device *pdev)
++{
++	int i;
++	int ret = 0;
++	struct device *dev = &pdev->dev;
++	struct mi_t1_gpio_data *mi_t1_data;
++	u32 config_gpio_count = 0;
++#if 0
++	const char *clk_names = NULL;
++#endif
++	const char *product_name = NULL;
++	dev_dbg(dev,"%s.\n", __func__);
++	mi_t1_data = devm_kzalloc(dev, sizeof(struct mi_t1_gpio_data), GFP_KERNEL);
++	if (!mi_t1_data) {
++		dev_err(dev, "Memor allocation error!.\n");
++		return -ENOMEM;
++	}
++	ret = of_property_read_u32(dev->of_node, "gpio-count", &config_gpio_count);
++	if (ret == 0) {
++		if(MI_T1_GPIO_COUNT_MAX <= config_gpio_count) {
++			dev_err(dev, "Too many gpio controlled,  please enlarge MI_T1_GPIO_COUNT_MAX if it is right !\n");
++			return -ENOMEM;
++		}
++		MI_T1_GPIO_COUNT = config_gpio_count;
++		b_legacy_drv  = false;
++		dev_dbg(dev,"t1_gpio_count = %d.\n", config_gpio_count);
++	} else {
++		dev_err(dev, " Get t1_gpio_count failed %d use default value 4 !\n",ret);
++		ret = 0;
++	}
++	config_gpio_count = 0;
++	ret = of_property_read_u32(dev->of_node, "first-gpio", &config_gpio_count);
++	dev_info(dev,"first gpio = %d.\n", config_gpio_count);
++	FIRST_GPIO_ID = config_gpio_count;
++	mi_t1_data->data = devm_kcalloc(dev, MI_T1_GPIO_COUNT, sizeof(struct gpio_data), GFP_KERNEL);
++	if (!mi_t1_data->data) {
++		dev_err(dev, "Memor allocation error!.\n");
++		return -ENOMEM;
++	}
++#if 0
++	ret = of_property_read_string(dev->of_node, "clock-names", &clk_names);
++	if (ret == 0) {
++		dev_info(dev,"clock-names = %s.\n", clk_names);
++		mi_t1_data->clk = devm_clk_get(dev, clk_names);
++		if (!IS_ERR(mi_t1_data->clk)) {
++			clk_reg = true;
++			dev_info(dev,"clk_get success\n");
++			if (__clk_is_enabled(mi_t1_data->clk)) {
++				clk_disable_unprepare(mi_t1_data->clk);
++				dev_info(dev,"clk default is set disable \n");
++			}
++		} else {
++			dev_info(dev,"clk_get failed\n");
++		}
++	} else {
++		dev_err(dev, "This project does not support clocks,ret= %d use default value!\n",ret);
++		ret = 0;
++	}
++#endif
++	ret = of_property_read_string(dev->of_node, "product-name", &product_name);
++	if (ret == 0) {
++	 dev_dbg(dev,"product_name = %s.\n", product_name);
++	 if(strcmp(product_name, "nezha") == 0) 
++	 t2_reg_enable = true;
++    }
++	else{
++		dev_err(dev, "This project does not support product-name,ret= %d !\n",ret);
++		ret = 0;
++	}
++	mutex_init(&mi_t1_data->lock);
++	mi_t1_data->dev = dev;
++	platform_set_drvdata(pdev, mi_t1_data);
++	for(i=0; i<MI_T1_GPIO_COUNT; i++) {
++		gpio_mi_t1_request_gpio(pdev, mi_t1_data, b_legacy_drv?mi_t1_gpio_names_legacy[i]:mi_t1_gpio_names[i],i);
++	}
++	//if(t2_reg_enable)
++	//   gpio_mi_t1_request_gpio(pdev, mi_t1_data, mi_t1_gpio_names[2],11);
++
++	if(b_legacy_drv) {
++		ret = sysfs_create_group(&dev->kobj, &attribute_group);
++		if (ret < 0) {
++			dev_err(dev, "Failed to create sysfs node.\n");
++			return -EINVAL;
++		}
++		mi_t1_gpio_fops.unlocked_ioctl = mi_t1_gpio_ioctl;
++	}
++	device_init_wakeup(dev, true);
++	ret = gpio_mi_t1_reg_chrdev(mi_t1_data);
++	if (ret) {
++		pr_err("%s register char dev failed, rc : %d", __func__, ret);
++		return ret;
++	}
++
++	init_waitqueue_head(&mi_t1_data->vctrl2_waitq);
++	atomic_set(&mi_t1_data->vctrl2_event, 0);
++	
++	mi_t1_data->vctrl2_thread = kthread_run(vctrl2_thread_func, mi_t1_data, "mi_t1_vctrl2");
++	if (IS_ERR(mi_t1_data->vctrl2_thread)) {
++		dev_err(dev, "Failed to create vctrl2 thread\n");
++		ret = PTR_ERR(mi_t1_data->vctrl2_thread);
++		mi_t1_data->vctrl2_thread = NULL;
++	}
++	ret = mi_t1_modem_config(mi_t1_data);
++	if (ret) { mi_t1_modem_deconfig(mi_t1_data); }
++
++	proc_create_data(MI_T1_GPIO_PROC_NAME, 0777, NULL, &t1_gpio_fops,(void*)mi_t1_data);
++	return ret;
++}
++static void gpio_mi_t1_remove(struct platform_device *pdev)
++{
++	struct mi_t1_gpio_data *mi_t1_data = platform_get_drvdata(pdev);
++	remove_proc_entry(MI_T1_GPIO_PROC_NAME,NULL);
++
++	if (mi_t1_data->vctrl2_thread) {
++		kthread_stop(mi_t1_data->vctrl2_thread);
++		mi_t1_data->vctrl2_thread = NULL;
++	}
++	sysfs_remove_group(&pdev->dev.kobj, &attribute_group);
++	dev_pm_clear_wake_irq(mi_t1_data->dev);
++	mutex_destroy(&mi_t1_data->lock);
++}
++#if defined(CONFIG_OF)
++static const struct of_device_id gpio_mi_t1_of_match[] = {
++	{ .compatible = "mdm,mi_t1_chip", },
++	{},
++};
++MODULE_DEVICE_TABLE(of, gpio_mi_t1_of_match);
++#endif
++#ifdef CONFIG_PM
++static int gpio_mi_t1_suspend(struct device *dev)
++{
++	struct mi_t1_gpio_data *mi_t1_data;
++	mi_t1_data = dev_get_drvdata(dev);
++	dev_info(dev, "mi_t1_suspend.\n");
++	return 0;
++}
++static int gpio_mi_t1_resume(struct device *dev)
++{
++	struct mi_t1_gpio_data *mi_t1_data;
++	mi_t1_data = dev_get_drvdata(dev);
++	dev_info(dev, "mi_t1_resume.\n");
++	return 0;
++}
++static const struct dev_pm_ops gpio_mi_t1_pm_ops = {
++	.suspend = gpio_mi_t1_suspend,
++	.resume = gpio_mi_t1_resume,
++	.freeze = gpio_mi_t1_suspend,
++	.restore = gpio_mi_t1_resume,
++};
++#endif
++static struct platform_driver gpio_mi_t1_driver = {
++	.driver = {
++	.name = "gpio-mi-t1",
++	.owner = THIS_MODULE,
++	.of_match_table = of_match_ptr(gpio_mi_t1_of_match),
++#ifdef CONFIG_PM
++	.pm = &gpio_mi_t1_pm_ops,
++#endif
++	},
++	.probe = gpio_mi_t1_probe,
++	.remove = gpio_mi_t1_remove,
++};
++static int __init gpio_mi_t1_driver_init(void)
++{
++	int err;
++	pr_info("%s.\n", __func__);
++	err = platform_driver_register(&gpio_mi_t1_driver);
++	if (err) {
++		pr_err("%s error: %d\n", __func__, err);
++	}
++	return err;
++}
++static void __exit gpio_mi_t1_driver_exit(void)
++{
++	platform_driver_unregister(&gpio_mi_t1_driver);
++}
++module_init(gpio_mi_t1_driver_init);
++module_exit(gpio_mi_t1_driver_exit);
++//module_platform_driver(gpio_mi_t1_driver);
++MODULE_AUTHOR("huangqianhong@xiaomi.com");
++MODULE_DESCRIPTION("Driver for mi_t1 GPIO control");
++MODULE_LICENSE("GPL v2");
+diff --git a/drivers/rfchip/jtag/Kconfig b/drivers/rfchip/jtag/Kconfig
+new file mode 100644
+index 0000000..c073799
+--- /dev/null
++++ b/drivers/rfchip/jtag/Kconfig
+@@ -0,0 +1,5 @@
++config MI_T2_JTAG
++	tristate "MI T2 jtag"
++	default n
++	help
++		This adds support for Mi T2 jtag.
+diff --git a/drivers/rfchip/jtag/Makefile b/drivers/rfchip/jtag/Makefile
+new file mode 100644
+index 0000000..e977216
+--- /dev/null
++++ b/drivers/rfchip/jtag/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0
++obj-y += jtag-io.o
+diff --git a/drivers/rfchip/jtag/define.h b/drivers/rfchip/jtag/define.h
+new file mode 100644
+index 0000000..0f4540b
+--- /dev/null
++++ b/drivers/rfchip/jtag/define.h
+@@ -0,0 +1,79 @@
++#ifndef _DEFINE_H_
++#define _DEFINE_H_
++
++
++/////////////operation result and feedback byte and uart msg/////////////
++#define   FAIL                         0x00
++#define   SUCCESS                      0x01
++#define   INVALID                      0x02
++#define   NoResult                     0xff
++#define   SuccessByte                  0x1b
++#define   FailByte                     0x1c
++#define   CommErrorByte                0x1d
++#define   InvalidByte                  0x1e
++
++#define   Idle_Msg                     0x00
++#define   EnterProgram_Msg             0x30
++#define   CheckIDCode_Msg              0x31
++#define   ProgramBscanRegister_Msg     0x32
++#define   EnableProgram_Msg            0x33
++#define   EraseDevice_Msg              0x34
++#define   ReadStatusBit_Msg            0x35
++#define   InitAddress_Msg              0x36
++#define   Program1Row_Msg              0x37
++#define   ProgramUserCode_Msg          0x38
++#define   ReadIncrRti_Msg              0x39
++#define   Verify1Row_Msg               0x3a
++#define   VerifyUserCode_Msg           0x3b
++#define   ProgramDoneBit_Msg           0x3c
++#define   SecureDevice_Msg             0x3d
++#define   ExitProgram_Msg              0x3e
++////////////////JTAG pin state table//////////////////
++#define RESET      0x00
++#define IDLE       0x01
++#define IRPAUSE    0x02
++#define DRPAUSE    0x03
++#define SHIFTIR    0x04
++#define SHIFTDR    0x05
++#define DRCAPTURE  0x06
++
++
++typedef struct
++{
++/*** JTAG state machine transistion table ***/
++uint8_t CurState;/*** From this state ***/
++uint8_t NextState;/*** Step to this state ***/
++uint8_t Pattern;/*** The pattern of TMS ***/
++uint8_t Pulses;/*** The number of steps ***/
++} JTAGState;
++
++JTAGState JTAGStateTable[25]=
++{
++  {DRPAUSE,  SHIFTDR,  0x80,  2},
++  {IRPAUSE,  SHIFTIR,  0x80,  2},
++  {SHIFTIR,  IRPAUSE,  0x80,  2},
++  {SHIFTDR,  DRPAUSE,  0x80,  2},
++  {DRPAUSE,  IDLE,     0xC0,  3},
++  {IRPAUSE,  IDLE,     0xC0,  3},
++  {RESET,    IDLE,     0x00,  1},
++  {RESET,    DRPAUSE,  0x50,  5},
++  {RESET,    IRPAUSE,  0x68,  6},
++  {IDLE,     RESET,    0xE0,  3},
++  {IDLE,     DRPAUSE,  0xA0,  4},
++  {IDLE,     IRPAUSE,  0xD0,  5},
++  {DRPAUSE,  RESET,    0xF8,  5},
++  {DRPAUSE,  IRPAUSE,  0xF4,  7},
++  {DRPAUSE,  DRPAUSE,  0xE8,  6},
++  {IRPAUSE,  RESET,    0xF8,  5},
++  {IRPAUSE,  DRPAUSE,  0xE8,  6},
++  {IRPAUSE,  SHIFTDR,  0xE0,  5},
++  {SHIFTIR,  IDLE,     0xC0,  3},
++  {SHIFTDR,  IDLE,     0xC0,  3},
++  {RESET,    RESET,    0xFC,  6},
++  {DRPAUSE,  DRCAPTURE,0xE0,  4},
++  {DRCAPTURE,DRPAUSE,  0x80,  2},
++  {IDLE,     DRCAPTURE,0x80,  2},
++  {IRPAUSE,  DRCAPTURE,0xE0,  4}
++};
++
++#endif
+\ No newline at end of file
+diff --git a/drivers/rfchip/jtag/jtag-io.c b/drivers/rfchip/jtag/jtag-io.c
+new file mode 100644
+index 0000000..6012c96
+--- /dev/null
++++ b/drivers/rfchip/jtag/jtag-io.c
+@@ -0,0 +1,557 @@
++#include <linux/device.h>
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/wait.h>
++#include <linux/types.h>
++#include <linux/gpio.h>
++#include <linux/of.h>
++#include <linux/of_gpio.h>
++#include <linux/gpio/consumer.h>
++#include <linux/of_address.h>
++#include <linux/of_device.h>
++#include <linux/platform_device.h>
++#include <linux/poll.h>
++#include <linux/slab.h>
++#include <linux/pm_wakeirq.h>
++#include <linux/regulator/consumer.h>
++#include <linux/ioctl.h>
++#include <linux/cdev.h>
++#include <linux/fs.h>
++#include <linux/uaccess.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/delay.h>
++#include "define.h"
++
++#define T2_JTAG_GPIO_PROC_NAME "t2_jtag_proc"
++u32 first_gpio = 0;
++
++enum {
++	MI_T2_JTAG_GPIO_TMS = 0,
++	MI_T2_GPIO_GPIO_TCK,
++	MI_T2_GPIO_JTAG_TDO,
++	MI_T2_GPIO_JTAG_TDI,
++};
++
++static const char * const mi_t2_jtag_gpio_names[] = {
++	"mi-t2-jtag-TMS",
++	"mi-t2-jtag-TCK",
++	"mi-t2-jtag-TDO",
++	"mi-t2-jtag-TDI",
++};
++
++struct gpio_data {
++	int gpio_num;
++	int gpio_status;
++	int gpio_offset_num;
++};
++struct t2_jtag_gpio_data {
++	struct device *dev;
++	struct mutex lock;	/* To set/get exported values in sysfs */
++	struct gpio_data *data; /*char dev related data */
++	char *driver_name;
++	dev_t mi_t2_jtag_major;
++	struct class *mi_t2_jtag_class;
++	struct device *chardev;
++	struct cdev cdev;
++	uint8_t ID_Code_Buffer[4];
++	uint8_t User_Code_Buffer[4];
++
++};
++
++int gpio_set(struct t2_jtag_gpio_data *t2_jtag_data, int gpio_type, bool gpio_value)
++{
++    struct device *dev = t2_jtag_data->dev;
++    int gpio = t2_jtag_data->data[gpio_type].gpio_num;
++    int rc = 0;
++
++    mutex_lock(&t2_jtag_data->lock);
++
++    if (!gpio_is_valid(gpio)) {
++        rc = -EINVAL;
++        goto unlock;
++    }
++
++    rc = gpio_direction_output(gpio, gpio_value);
++    if (rc)
++        dev_err(dev, "Failed to set %s output: %d\n",
++               mi_t2_jtag_gpio_names[gpio_type], rc);
++    else
++        gpio_set_value(gpio, gpio_value); // 显式设置电平
++
++unlock:
++    mutex_unlock(&t2_jtag_data->lock);
++    dev_dbg(dev, "%s, type[%d] set %d, rc[%d]\n",
++            __func__, gpio_type, gpio_value, rc);
++    return rc;
++}
++
++bool gpio_get(struct t2_jtag_gpio_data *t2_jtag_data, int gpio_type)
++{
++    struct device *dev = t2_jtag_data->dev;
++    int gpio = t2_jtag_data->data[gpio_type].gpio_num;
++    bool gpio_value = false;
++    int rc = 0; // 默认成功
++
++    mutex_lock(&t2_jtag_data->lock);
++
++    if (!gpio_is_valid(gpio)) {
++        dev_err(dev, "GPIO %s (num=%d) is invalid\n",
++               mi_t2_jtag_gpio_names[gpio_type], gpio);
++        rc = -EINVAL;
++        goto unlock;
++    }
++
++    gpio_value = gpio_get_value(gpio);
++    dev_dbg(dev, "Read %s (num=%d) value: %d\n",
++           mi_t2_jtag_gpio_names[gpio_type], gpio, gpio_value);
++
++unlock:
++    mutex_unlock(&t2_jtag_data->lock);
++
++    dev_dbg(dev, "%s, type[%d] get %d, rc[%d]\n",
++            __func__, gpio_type, gpio_value, rc);
++
++    return (rc == 0) ? gpio_value : false;
++}
++
++/*********************JTAG Core code Start*******************************************************/
++#define W_TMS(x) gpio_set(t2_jtag_data, MI_T2_JTAG_GPIO_TMS, x)
++#define W_TCK(x) gpio_set(t2_jtag_data, MI_T2_GPIO_GPIO_TCK, x)
++#define W_TDI(x) gpio_set(t2_jtag_data, MI_T2_GPIO_JTAG_TDI, x)
++#define R_TDO    gpio_get(t2_jtag_data, MI_T2_GPIO_JTAG_TDO)
++#define Send_1Clk() W_TCK(1);W_TCK(0)
++#define Send_Num_Clk(x) for(int i=0;i < (x); i++) Send_1Clk()
++#define Wait_ms(x) msleep(x)
++
++uint8_t CurState = RESET;
++uint8_t	TDI_Buffer[26];
++uint8_t TDO_Buffer[22];
++uint8_t MASK_Buffer[22];
++
++
++
++void Set_JTAG_State_Machine(struct t2_jtag_gpio_data *t2_jtag_data, uint8_t nextstate)
++{
++	uint8_t  i,j,temp;
++	if((CurState == nextstate)&&(CurState != RESET)) return;
++	for(i = 0;i < 25;i++)
++	{
++		if((CurState == JTAGStateTable[i].CurState)&&(nextstate == JTAGStateTable[i].NextState)) break;
++	}
++	CurState = nextstate;
++	temp = JTAGStateTable[i].Pattern;
++	for(j = 0;j < JTAGStateTable[i].Pulses;j++)
++	{
++		if((temp & 0x80)== 0x80) W_TMS(1);
++		else W_TMS(0);
++		Send_1Clk();
++		temp = temp << 1;
++	}
++	W_TDI(0);
++	W_TMS(0);
++}
++
++uint8_t Excute_SIR(struct t2_jtag_gpio_data *t2_jtag_data, uint8_t instruction)
++{
++	uint8_t i;
++	Set_JTAG_State_Machine(t2_jtag_data,IRPAUSE);
++	Set_JTAG_State_Machine(t2_jtag_data,SHIFTIR);
++	for(i = 0; i < 8; i++)
++	{
++		W_TDI(instruction&0x01);
++		instruction = instruction >> 1;
++		if(i < 7)Send_1Clk();
++	}
++	Set_JTAG_State_Machine(t2_jtag_data,IRPAUSE);
++	return(SUCCESS);
++}
++
++uint8_t Excute_SDR(struct t2_jtag_gpio_data *t2_jtag_data,uint8_t bit_len, uint8_t TDI_mark, uint8_t TDO_mark, uint8_t mask_mark)
++{
++	uint8_t i;
++	uint8_t TDI_data,TDO_data,mask_data,ptr,result;
++	ptr = 0;
++	result = SUCCESS;
++	Set_JTAG_State_Machine(t2_jtag_data,DRPAUSE);
++	Set_JTAG_State_Machine(t2_jtag_data,SHIFTDR);
++
++	for(i = 0;i < bit_len;i++)
++	{
++		if((i%8)== 0)
++		{
++			if(TDI_mark == 1)TDI_data = TDI_Buffer[ptr];else TDI_data = 0x00;
++			if(mask_mark == 1)mask_data = MASK_Buffer[ptr];else mask_data = 0xff;
++			TDO_data = TDO_Buffer[ptr];
++			ptr++;
++		}
++		if((TDI_data & 0x01) == 0x01) W_TDI(1); else W_TDI(0);
++		if((TDO_mark == 1)&&((mask_data & 0x01) == 0x01))
++		{
++			if((TDO_data & 0x01) != R_TDO) result = FAIL;
++		}
++		TDI_data = TDI_data >> 1;
++		TDO_data = TDO_data >> 1;
++		mask_data = mask_data >> 1;
++		if((i+1) < bit_len)Send_1Clk();
++	}
++	Set_JTAG_State_Machine(t2_jtag_data,DRPAUSE);
++	return(result);
++}
++
++uint8_t Excute_SDR_V2(struct t2_jtag_gpio_data *t2_jtag_data, uint8_t bit_len, uint8_t tdi_mark, uint8_t tdo_mark, uint8_t mask_mark, uint8_t *read_buffer_out)
++{
++	int ptr = 0;
++	uint8_t i;
++	uint8_t tdi_data,tdo_data,mask_data;
++	uint8_t result = SUCCESS;
++
++	uint8_t write_buffer[32] = {0};
++	uint8_t current_write = 0;
++	uint8_t write_bitcnt = 0;
++	uint8_t write_index = 0;
++
++	uint8_t current_read = 0;
++	uint8_t read_bitcnt = 0;
++	uint8_t read_index = 0;
++
++	Set_JTAG_State_Machine(t2_jtag_data,DRPAUSE);
++	Set_JTAG_State_Machine(t2_jtag_data,SHIFTDR);
++
++	for (i = 0; i < bit_len; i++)
++	{
++		if ((i%8)== 0)
++		{
++			tdi_data = tdi_mark ? TDI_Buffer[ptr] : 0x00;
++			mask_data = mask_mark ? MASK_Buffer[ptr] : 0xFF;
++			tdo_data = TDO_Buffer[ptr];
++			ptr++;
++		}
++
++		uint8_t tdi_bit = tdi_data & 0x01;
++		W_TDI(tdi_bit);
++		current_write |= (tdi_bit <<  write_bitcnt);
++		write_bitcnt++;
++		if (write_bitcnt == 8)
++		{
++			write_buffer[write_index++] = current_write;
++			current_write = 0;
++			write_bitcnt = 0;
++		}
++
++		uint8_t tdo_bit = R_TDO ? 1 : 0;
++		current_read |= (tdo_bit <<  read_bitcnt);
++		read_bitcnt++;
++		if (read_bitcnt == 8)
++		{
++			read_buffer_out[read_index++] = current_read;
++			current_read = 0;
++			read_bitcnt = 0;
++		}
++
++		if(tdo_mark && (mask_data & 0x01))
++		{
++			if((tdo_data & 0x01) != R_TDO)
++			{
++				result = FAIL;
++			}
++		}
++
++		tdi_data >>= 1;
++		tdo_data >>= 1;
++		mask_data >>= 1;
++		if ((i+1) < bit_len)
++		{
++			Send_1Clk();
++		}
++	}
++
++	if (write_bitcnt > 0)
++	{
++		write_buffer[write_index] = current_write;
++		write_index++;
++	}
++	if (read_bitcnt > 0)
++	{
++		read_buffer_out[read_index] = current_read;
++		read_index++;
++	}
++	Set_JTAG_State_Machine(t2_jtag_data,DRPAUSE);
++
++	pr_info("\n[SDR Debug] BitLen:%d  TDI_Mark:%d  Result:%02X\n", bit_len, tdi_mark, result);
++	pr_info("tdi Write data:\n");
++	uint8_t write_bytes = bit_len/8;
++	uint8_t write_remain = bit_len%8;
++	for (i = 0; i < write_bytes; i++)
++	{
++		pr_info("  Byte %02d: 0x%02X", i, write_buffer[i]);
++		if (tdi_mark)
++		{
++			pr_info(" (From Buffer:0x%02X)", TDI_Buffer[i]);
++		}
++		pr_info("\n");
++	}
++	if (write_remain > 0)
++	{
++		pr_info("  Remain Bits: 0x%02X (Valid %d bits)\n", write_buffer[write_bytes], write_remain);
++	}
++	pr_info("tdo Read data:\n");
++	uint8_t read_bytes = bit_len/8;
++	uint8_t read_remain = bit_len%8;
++	for (i = 0; i < read_bytes; i++)
++	{
++		pr_info("  Byte %02d: 0x%02X \n", i, read_buffer_out[i]);
++	}
++	if (read_remain > 0)
++	{
++		pr_info("  Remain Bits: 0x%02X (Valid %d bits)\n", read_buffer_out[read_bytes], read_remain);
++	}
++	return(result);
++}
++
++uint8_t Check_IDCode(struct t2_jtag_gpio_data *t2_jtag_data)
++{
++	uint8_t result = SUCCESS;
++	Excute_SIR(t2_jtag_data,0xe0);
++	TDO_Buffer[0] = 0x43;
++	TDO_Buffer[1] = 0x30;
++	TDO_Buffer[2] = 0x2b;
++	TDO_Buffer[3] = 0x01;
++	memset(t2_jtag_data->ID_Code_Buffer, 0, sizeof(t2_jtag_data->ID_Code_Buffer));
++	result = Excute_SDR_V2(t2_jtag_data, 32, 0, 1, 0, t2_jtag_data->ID_Code_Buffer);
++	return(result);
++}
++
++uint8_t Enable_Program(struct t2_jtag_gpio_data *t2_jtag_data)
++{
++	uint8_t result = SUCCESS;
++	Excute_SIR(t2_jtag_data,0x74);
++	TDI_Buffer[0] = 0x08;
++	result = Excute_SDR(t2_jtag_data,8,1,0,0);
++	Set_JTAG_State_Machine(t2_jtag_data,IDLE);
++	Send_Num_Clk(2);
++	Wait_ms(1);
++	return(SUCCESS);
++}
++
++uint8_t Exit_program(struct t2_jtag_gpio_data *t2_jtag_data)
++{
++	uint8_t result = SUCCESS;
++	result = Excute_SIR(t2_jtag_data,0x26);
++	Set_JTAG_State_Machine(t2_jtag_data,IDLE);
++	Send_Num_Clk(2);
++	Wait_ms(1000);
++	result = Excute_SIR(t2_jtag_data,0xff);
++	Set_JTAG_State_Machine(t2_jtag_data,IDLE);
++	Send_Num_Clk(100);
++	Wait_ms(100);
++	return(SUCCESS);
++}
++
++uint8_t Read_user_code(struct t2_jtag_gpio_data *t2_jtag_data)
++{
++	uint8_t result = SUCCESS;
++	Excute_SIR(t2_jtag_data,0xc0);
++	Set_JTAG_State_Machine(t2_jtag_data,IDLE);
++	Send_Num_Clk(2);
++	Wait_ms(1);
++	memset(t2_jtag_data->User_Code_Buffer, 0, sizeof(t2_jtag_data->User_Code_Buffer));
++	result = Excute_SDR_V2(t2_jtag_data, 32, 0, 1, 0, t2_jtag_data->User_Code_Buffer);
++	return(result);
++}
++
++void Init_JTAG(struct t2_jtag_gpio_data *t2_jtag_data)
++{
++	CurState = RESET;
++	memset(TDI_Buffer, 0, sizeof(TDI_Buffer));
++    memset(TDO_Buffer, 0, sizeof(TDO_Buffer));
++	memset(MASK_Buffer, 0, sizeof(MASK_Buffer));
++	Set_JTAG_State_Machine(t2_jtag_data,RESET);
++	Set_JTAG_State_Machine(t2_jtag_data,IDLE);
++}
++
++
++/*********************JTAG Core code END ******************************************************/
++
++
++static int t2_chip_data_show(struct seq_file *m, void *v)
++{
++	struct t2_jtag_gpio_data *t2_jtag_data =(struct t2_jtag_gpio_data *) m->private;
++	Init_JTAG(t2_jtag_data);
++	Check_IDCode(t2_jtag_data);
++	seq_printf(m, "ChipID Code: 0x%02X%02X%02X%02X\n",t2_jtag_data->ID_Code_Buffer[3],t2_jtag_data->ID_Code_Buffer[2],t2_jtag_data->ID_Code_Buffer[1],t2_jtag_data->ID_Code_Buffer[0]);
++	Init_JTAG(t2_jtag_data);
++	Enable_Program(t2_jtag_data);
++	Read_user_code(t2_jtag_data);
++	seq_printf(m, "User Code: 0x%02X%02X%02X%02X\n",t2_jtag_data->User_Code_Buffer[3],t2_jtag_data->User_Code_Buffer[2],t2_jtag_data->User_Code_Buffer[1],t2_jtag_data->User_Code_Buffer[0]);
++	Exit_program(t2_jtag_data);
++	return 0;
++}
++
++static int t2_jtag_gpio_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, t2_chip_data_show, file_inode(file)->i_private);
++}
++
++static struct proc_ops t2_jtag_fops = {
++	.proc_open	= t2_jtag_gpio_open,
++	.proc_read	= seq_read,
++	.proc_lseek	= seq_lseek,
++	.proc_release	= single_release,
++};
++
++static int t2_jtag_gpio_request(struct platform_device *pdev, struct t2_jtag_gpio_data * t2_jtag_data, const char* gpio_name, int idx)
++{
++	int ret = 0;
++	int gpio_num = -1;
++	struct device *dev = &pdev->dev;
++	struct device_node *np = dev->of_node;
++	if(idx == -1) {
++		dev_err(dev, "Invalid gpio config name: %s",gpio_name);
++		return -1;
++	}
++	gpio_num = of_get_named_gpio(np, gpio_name, 0);
++	if (gpio_num < 0) {
++		dev_err(dev, "Failed to get gpio %s, error: %d.\n", gpio_name, gpio_num);
++	}
++
++    t2_jtag_data->data[idx].gpio_offset_num = gpio_num-first_gpio;
++	ret = devm_gpio_request(dev, gpio_num, gpio_name);
++	if (ret) {
++		dev_err(dev, "Request gpio %s (num=%d) failed, error: %d\n", gpio_name, gpio_num, ret);
++		return ret;
++	}
++
++	if (strcmp(gpio_name, "mi-t2-jtag-TDO") == 0) {
++		ret = gpio_direction_input(gpio_num);
++	} else {
++		ret = gpio_direction_output(gpio_num, 0);
++	}
++
++	dev_info(dev, "%s, #%u. offset=%u\n", gpio_name, gpio_num, t2_jtag_data->data[idx].gpio_offset_num);
++	t2_jtag_data->data[idx].gpio_num = gpio_num;
++	return ret;
++}
++
++static int t2_jtag_gpio_probe(struct platform_device *pdev)
++{
++	int i;
++	int ret = 0;
++	struct device *dev = &pdev->dev;
++	struct t2_jtag_gpio_data *t2_jtag_data;
++	u32 config_gpio_count = 0;
++
++	dev_info(dev,"%s\n", __func__);
++	t2_jtag_data = devm_kzalloc(dev, sizeof(struct t2_jtag_gpio_data), GFP_KERNEL);
++	t2_jtag_data->driver_name = "mi_t2_jtag_gpio";
++	if (!t2_jtag_data) {
++		dev_err(dev, "Memor allocation error!.\n");
++		return -ENOMEM;
++	}
++
++	ret = of_property_read_u32(dev->of_node, "gpio-count", &config_gpio_count);
++	if (ret == 0) {
++		dev_info(dev,"t2_jtag_gpio_count = %d.\n", config_gpio_count);
++	} else {
++		dev_err(dev, " Get t2_jtag_gpio_count failed %d use default value 4 !\n",ret);
++		ret = 0;
++	}
++
++	ret = of_property_read_u32(dev->of_node, "first-gpio", &first_gpio);
++	dev_info(dev,"first gpio = %d.\n", first_gpio);
++
++	t2_jtag_data->data = devm_kcalloc(dev, config_gpio_count, sizeof(struct gpio_data), GFP_KERNEL);
++	if (!t2_jtag_data->data) {
++		dev_err(dev, "Memor allocation error!.\n");
++		return -ENOMEM;
++	}
++
++	mutex_init(&t2_jtag_data->lock);
++	t2_jtag_data->dev = dev;
++	platform_set_drvdata(pdev, t2_jtag_data);
++	for(i=0; i < config_gpio_count; i++) {
++		t2_jtag_gpio_request(pdev, t2_jtag_data, mi_t2_jtag_gpio_names[i], i);
++	}
++	device_init_wakeup(dev, true);
++
++	proc_create_data(T2_JTAG_GPIO_PROC_NAME, 0777, NULL, &t2_jtag_fops, t2_jtag_data);
++	return ret;
++}
++
++static void t2_jtag_gpio_remove(struct platform_device *pdev)
++{
++	struct t2_jtag_gpio_data *t2_jtag_data = platform_get_drvdata(pdev);
++	remove_proc_entry(T2_JTAG_GPIO_PROC_NAME,NULL);
++	mutex_destroy(&t2_jtag_data->lock);
++}
++
++static const struct of_device_id t2_jtag_gpio_of_match[] = {
++	{ .compatible = "mdm,mi_t2_jtag", },
++	{},
++};
++MODULE_DEVICE_TABLE(of, t2_jtag_gpio_of_match);
++
++#ifdef CONFIG_PM
++static int t2_jtag_gpio_suspend(struct device *dev)
++{
++	struct t2_jtag_gpio_data *t2_jtag_data;
++	t2_jtag_data = dev_get_drvdata(dev);
++	dev_info(dev, "t2_jtag_suspend.\n");
++	return 0;
++}
++
++static int t2_jtag_gpio_resume(struct device *dev)
++{
++	struct t2_jtag_gpio_data *t2_jtag_data;
++	t2_jtag_data = dev_get_drvdata(dev);
++	dev_info(dev, "t2_jtag_resume.\n");
++	return 0;
++}
++
++static const struct dev_pm_ops t2_jtag_gpio_pm_ops = {
++	.suspend = t2_jtag_gpio_suspend,
++	.resume = t2_jtag_gpio_resume,
++	.freeze = t2_jtag_gpio_suspend,
++	.restore = t2_jtag_gpio_resume,
++};
++#endif
++
++static struct platform_driver jtag_gpio_driver = {
++	.driver = {
++	.name = "t2-jtag-gpio-driver",
++	.owner = THIS_MODULE,
++	.of_match_table = of_match_ptr(t2_jtag_gpio_of_match),
++#ifdef CONFIG_PM
++	.pm = &t2_jtag_gpio_pm_ops,
++#endif
++	},
++	.probe = t2_jtag_gpio_probe,
++	.remove = t2_jtag_gpio_remove,
++};
++
++static int __init jtag_gpio_driver_init(void)
++{
++	int err;
++	pr_info("%s\n", __func__);
++	err = platform_driver_register(&jtag_gpio_driver);
++	if (err) {
++		pr_err("%s error: %d\n", __func__, err);
++	}
++	return err;
++}
++
++static void __exit jtag_gpio_driver_exit(void)
++{
++	pr_info("%s enter\n", __func__);
++	platform_driver_unregister(&jtag_gpio_driver);
++	pr_info("%s exit\n", __func__);
++}
++
++module_init(jtag_gpio_driver_init);
++module_exit(jtag_gpio_driver_exit);
++
++MODULE_AUTHOR("zhanghanghang@xiaomi.com");
++MODULE_DESCRIPTION("Driver for mi t2 jtag GPIO control");
++MODULE_LICENSE("GPL v2");
