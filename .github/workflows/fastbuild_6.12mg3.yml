@@ -75,8 +75,8 @@ on:
         required: true
         type: boolean
         default: 'false'
-      adios_enable:
-        description: '是否启用ADIOS IO调度器支持(提升IO读写性能)'
+      sakura_enable:
+        description: '是否启用SAKURA IO调度器支持'
         required: true
         type: boolean
         default: 'false'
@@ -607,6 +607,14 @@ jobs:
           patch -p1 -F 3 < 0008-binder-supersede-outdated-async-txn.patch || true
           patch -p1 -F 3 < 0009-dcvs-arbi-calibration.patch || true
 
+      - name: 启用SAKURA IO调度器
+        if: inputs.sakura_enable
+        run: |
+          echo "正在启用SAKURA IO调度器"
+          cd kernel_workspace
+          echo "CONFIG_MQ_IOSCHED_SAKURA=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_MQ_IOSCHED_SAKURA_DEFAULT=y" >> ./common/arch/arm64/configs/gki_defconfig
+          
       - name: 启用ADIOS IO调度器
         if: inputs.adios_enable
         run: |
