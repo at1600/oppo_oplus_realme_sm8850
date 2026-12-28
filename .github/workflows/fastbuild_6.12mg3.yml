@@ -356,8 +356,7 @@ jobs:
           cp ./$GITHUB_ACTOR/zram_patch/lz4-1.10-armv8-neon.patch ./common/
           cd ./common
           patch -p1 -F 3 < lz4-1.10-armv8-neon.patch || true
-          echo "CONFIG_ZRAM=y" >> ./common/arch/arm64/configs/gki_defconfig
-          
+
       - name: 应用 lz4kd 补丁
         if: inputs.lz4kd_enable
         run: |
