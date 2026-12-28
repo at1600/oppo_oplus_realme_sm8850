@@ -37,6 +37,11 @@ on:
         required: true
         type: boolean
         default: 'false'
+      onlylz4_enable:
+        description: '是否安装 lz4 1.10.0+ ARMv8 NEON 汇编加速'
+        required: true
+        type: boolean
+        default: 'false'
       lz4kd_enable:
         description: '是否安装 LZ4KD 补丁(若已开启lz4+zstd补丁则可不开启)'
         required: true
@@ -342,6 +347,16 @@ jobs:
           patch -p1 -F 3 < 001-lz4.patch || true
           patch -p1 -F 3 < 002-zstd.patch || true
 
+      - name: 应用lz4 1.10.0 & ARMv8 NEON 汇编加速
+        if: inputs.onlylz4_enable
+        run: |
+          echo "正在添加lz4 1.10.0 & ARMv8 NEON 汇编加速"
+          cd kernel_workspace
+          git clone --depth=1 https://github.com/$GITHUB_REPOSITORY.git -b $GITHUB_REF_NAME $GITHUB_ACTOR
+          cp ./$GITHUB_ACTOR/zram_patch/lz4-1.10-armv8-neon.patch ./common/
+          cd ./common
+          patch -p1 -F 3 < lz4-1.10-armv8-neon.patch || true
+          
       - name: 应用 lz4kd 补丁
         if: inputs.lz4kd_enable
         run: |
