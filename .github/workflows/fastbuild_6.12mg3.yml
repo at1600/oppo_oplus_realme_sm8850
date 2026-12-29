@@ -355,11 +355,11 @@ jobs:
           git clone --depth=1 https://github.com/$GITHUB_REPOSITORY.git -b $GITHUB_REF_NAME $GITHUB_ACTOR
           cp ./$GITHUB_ACTOR/zram_patch/lz4-1.10-armv8-neon.patch ./common/
           cp ./$GITHUB_ACTOR/zram_patch/zram-default-comp-pref.patch ./common/
-          cp ./$GITHUB_ACTOR/zram_patch/ lzo-6.18-master.patch ./common/
+          cp ./$GITHUB_ACTOR/zram_patch/lzo-6.18-master.patch ./common/
           cd ./common
           patch -p1 -F 3 < lz4-1.10-armv8-neon.patch || true
           patch -p1 -F 3 < zram-default-comp-pref.patch || true
-          patch -p1 -F 3 <  lzo-6.18-master.patch || true
+          patch -p1 -F 3 < lzo-6.18-master.patch || true
 
       - name: 应用 lz4kd 补丁
         if: inputs.lz4kd_enable
