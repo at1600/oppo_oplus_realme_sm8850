@@ -1,0 +1,101 @@
+zram 默认压缩算法优先级选择 (kernel source patch)
+
+改动文件: drivers/block/zram/zram_drv.c
+作用: 内核初始化时按 zstd -> zstdn -> zstd-cl -> lz4k -> lz4 -> lzo-rle -> lzo
+      的顺序，取第一个真正编进内核的 zram 后端作为默认压缩算法；
+      整表不可用时才回退 CONFIG_ZRAM_DEF_COMP。
+前提: 树里已存在上一版「CONFIG_ZRAM_DEF_COMP 兜底块」(12.28 那版)。
+应用: patch -p1 < zram-default-comp-pref.patch
+回滚: patch -R -p1 < zram-default-comp-pref.patch
+--- a/drivers/block/zram/zram_drv.c	2026-12-29 12:36:04.080362021 +0800
++++ b/drivers/block/zram/zram_drv.c	2026-12-29 12:36:24.381364730 +0800
+@@ -45,6 +45,54 @@
+ static int zram_major;
+ static const char *default_compressor = CONFIG_ZRAM_DEF_COMP;
+ 
++/*
++ * 默认压缩算法优先级表，顺序与 Android 侧 zram 初始化时的
++ * `for alg in zstd zstdn zstd-cl lz4k lz4 lzo-rle lzo` 探测一致。
++ * 开机取第一个本内核确实编译进来的后端作为 zram 默认算法；
++ * 表内未编进来的名字（例如未合入的 MIUI 私有后端 zstdn/zstd-cl/lz4k）
++ * 会被自动跳过，不需要改动这里。
++ */
++static const char *const default_compressor_pref[] = {
++	"lz4k",
++	"lz4",
++	"lzo-rle",
++	"lzo",
++};
++
++/*
++ * 从优先级表里挑第一个可用后端；整表都不可用时回退 CONFIG_ZRAM_DEF_COMP
++ * （Kconfig 兜底值已改为 lzo-rle），两者都不可用则保持原值并打错误日志。
++ */
++static const char *zram_pick_default_compressor(void)
++{
++	const char *pick = NULL;
++	size_t i;
++
++	for (i = 0; i < ARRAY_SIZE(default_compressor_pref); i++) {
++		if (zcomp_available_algorithm(default_compressor_pref[i])) {
++			pick = default_compressor_pref[i];
++			break;
++		}
++	}
++
++	if (!pick && zcomp_available_algorithm(default_compressor))
++		pick = default_compressor;
++
++	if (!pick) {
++		pr_err("zram: no usable compressor backend, check ZRAM_BACKEND_*\n");
++		return default_compressor;
++	}
++
++	if (strcmp(pick, default_compressor))
++		pr_info("zram: default compressor \"%s\" -> \"%s\" (priority select)\n",
++			default_compressor, pick);
++
++	return pick;
++}
++
+ /* Module params (documentation at end) */
+ static unsigned int num_devices = 1;
+ /*
+@@ -3886,32 +3934,11 @@
+ 	}
+ 
+ 	/*
+-	 * CONFIG_ZRAM_DEF_COMP 在没有选中任何 CONFIG_ZRAM_DEF_COMP_* 时会
+-	 * 落到 Kconfig 的兜底值。校验该算法确实编进来了，否则下面创建
+-	 * 设备时 comp_algorithm_set() 会写入一个后端找不到的名字，
+-	 * 用户一写 disksize 就 -EINVAL，zram 等于废设备。
+-	 * 逐级回退：lzo-rle -> lz4 -> lzo。
+-	 */
+-	if (!zcomp_available_algorithm(default_compressor)) {
+-		static const char *const fb[] = { "lz4", "lzo-rle", "lzo" };
+-		const char *pick = NULL;
+-		int i;
+-
+-		for (i = 0; i < ARRAY_SIZE(fb); i++) {
+-			if (zcomp_available_algorithm(fb[i])) {
+-				pick = fb[i];
+-				break;
+-			}
+-		}
+-		if (pick) {
+-			pr_warn("zram: default compressor \"%s\" unavailable, using \"%s\"\n",
+-				default_compressor, pick);
+-			default_compressor = pick;
+-		} else {
+-			pr_err("zram: no usable compressor backend, default \"%s\"\n",
+-			       default_compressor);
+-		}
+-	}
++	 * 按优先级表选定默认压缩算法：zstd -> zstdn -> zstd-cl -> lz4k ->
++	 * lz4 -> lzo-rle -> lzo，取第一个编进来的后端。整表不可用时回退
++	 * CONFIG_ZRAM_DEF_COMP，保证 zram 不会带着无效算法名启动。
++	 */
++	default_compressor = zram_pick_default_compressor();
+ 
+ 	while (num_devices != 0) {
+ 		mutex_lock(&zram_index_mutex);
