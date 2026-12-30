@@ -1,0 +1,714 @@
+diff --git a/arch/arm64/configs/gki_defconfig b/arch/arm64/configs/gki_defconfig
+index 7ed6a83..6694457 100644
+--- a/arch/arm64/configs/gki_defconfig
++++ b/arch/arm64/configs/gki_defconfig
+@@ -353,7 +353,9 @@ CONFIG_ZRAM_BACKEND_LZO=y
+ # CONFIG_ZRAM_DEF_COMP_LZO=n
+ CONFIG_ZRAM_WRITEBACK=y
+ CONFIG_ZRAM_MULTI_COMP=y
+-CONFIG_ZRAM_ANDROID_IOCTL is not set
++CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y
++CONFIG_ZRAM_ANDROID_IOCTL=y
++CONFIG_FRAME_FREQ_HINT=y
+ CONFIG_BLK_DEV_LOOP=y
+ CONFIG_BLK_DEV_LOOP_MIN_COUNT=16
+ CONFIG_BLK_DEV_RAM=y
+diff --git a/drivers/cpufreq/Kconfig b/drivers/cpufreq/Kconfig
+index 655cf94..02a8d93 100644
+--- a/drivers/cpufreq/Kconfig
++++ b/drivers/cpufreq/Kconfig
+@@ -371,4 +371,23 @@ config ACPI_CPPC_CPUFREQ_FIE
+ 
+ endif
+ 
++config FRAME_FREQ_HINT
++	bool "FPS-aware CPU max frequency capping"
++	depends on CPU_FREQ
++	depends on PM
++	depends on SYSFS
++	help
++	  Tracks the frame rate reported by the display pipeline or by
++	  userspace and caps the maximum frequency of every cpufreq policy
++	  according to a frame-rate -> frequency-percentage table.
++
++	  The cap is applied as a FREQ_QOS_MAX constraint on each policy, so
++	  the governor keeps scaling below the cap and thermal or PowerHAL
++	  requests for a lower maximum still win.
++
++	  Interface: /sys/kernel/frame_freq_hint/{enabled,caps,sustain_ms,
++	  fps_in,frame,fps,tier,status}
++
++	  If unsure, say N.
++
+ endmenu
+diff --git a/drivers/cpufreq/Makefile b/drivers/cpufreq/Makefile
+index 894b10f..a4eba93 100644
+--- a/drivers/cpufreq/Makefile
++++ b/drivers/cpufreq/Makefile
+@@ -76,6 +76,7 @@ obj-$(CONFIG_ARM_PXA2xx_CPUFREQ)	+= pxa2xx-cpufreq.o
+ obj-$(CONFIG_PXA3xx)			+= pxa3xx-cpufreq.o
+ obj-$(CONFIG_ARM_QCOM_CPUFREQ_HW)	+= qcom-cpufreq-hw.o
+ obj-$(CONFIG_ARM_QCOM_CPUFREQ_NVMEM)	+= qcom-cpufreq-nvmem.o
++obj-$(CONFIG_FRAME_FREQ_HINT)		+= frame_freq_hint.o
+ obj-$(CONFIG_ARM_RASPBERRYPI_CPUFREQ) 	+= raspberrypi-cpufreq.o
+ obj-$(CONFIG_ARM_S3C64XX_CPUFREQ)	+= s3c64xx-cpufreq.o
+ obj-$(CONFIG_ARM_S5PV210_CPUFREQ)	+= s5pv210-cpufreq.o
+diff --git a/drivers/cpufreq/frame_freq_hint.c b/drivers/cpufreq/frame_freq_hint.c
+new file mode 100644
+index 0000000..907d1ca
+--- /dev/null
++++ b/drivers/cpufreq/frame_freq_hint.c
+@@ -0,0 +1,621 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * frame_freq_hint.c - FPS-aware CPU max frequency capping
++ *
++ * 思路
++ * ----
++ * 帧率决定"这一档是否需要满频"：
++ *   120fps 档 -> 不限制（policy 上限 = cpuinfo.max_freq）
++ *    90fps 档 -> 每簇上限 = max_freq * 85%
++ *    60fps 档 -> 每簇上限 = max_freq * 70%
++ *    30fps 档 -> 每簇上限 = max_freq * 55%
++ * 上限通过 freq_qos 的 FREQ_QOS_MAX 请求挂在每个 cpufreq policy 上，
++ * cpufreq core 会把 policy->max 钳到 min(所有 max 请求)，因此：
++ *   - schedutil 仍然在上限以下自由升频，只是天花板变低；
++ *   - 温控 / PowerHAL 若请求了更低的上限，取更小值，不会被本驱动抬高。
++ *
++ * 帧来源（三选一，可同时用）
++ * --------------------------
++ * 1) 内核显示侧每帧调用 frame_freq_hint_report_frame();
++ * 2) 用户态每帧 echo <任意数字> > /sys/kernel/frame_freq_hint/frame
++ *    （sysfs 写入开销大，只用于低频喂数据）
++ * 3) 已有 FPS 数值的一方直接 echo <fps> > /sys/kernel/frame_freq_hint/fps_in
++ *    （1Hz 一次即可，绕过 sustain 延时，立即生效）
++ *
++ * 保护
++ * ----
++ * 每个窗口都会重扫 policy（应对 cpufreq 驱动晚于本驱动加载），
++ * 并检测 policy->max 被外部抬高的情况后重刷一次 qos 请求。
++ */
++
++#define pr_fmt(fmt) "frame_freq_hint: " fmt
++
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/init.h>
++#include <linux/cpufreq.h>
++#include <linux/pm_qos.h>
++#include <linux/ktime.h>
++#include <linux/math64.h>
++#include <linux/spinlock.h>
++#include <linux/mutex.h>
++#include <linux/list.h>
++#include <linux/slab.h>
++#include <linux/workqueue.h>
++#include <linux/sysfs.h>
++#include <linux/kobject.h>
++#include <linux/device.h>
++#include <linux/string.h>
++#include <linux/mm.h>
++#include <linux/frame_freq_hint.h>
++
++#define FFH_MAX_TIERS		8
++#define FFH_WINDOW_MS		200	/* 统计窗口 / 决策周期 */
++#define FFH_IDLE_WINDOWS	5	/* 连续 5 个窗口无帧（1s）解除限制 */
++
++struct ffh_tier {
++	u32 min_fps;	/* fps >= min_fps 命中本档，表按 min_fps 降序 */
++	u32 pct;	/* 该档允许的最高频率占 cpuinfo.max_freq 的百分比 */
++};
++
++struct ffh_cpu_policy {
++	struct list_head node;
++	struct cpufreq_policy *policy;
++	struct freq_qos_request qos_max;
++	u32 max_khz;
++	u32 capped_khz;
++	s32 qos_value;
++	bool attached;
++};
++
++static struct ffh_tier ffh_tiers[FFH_MAX_TIERS] = {
++	{ 120, 100 },
++	{ 90, 85 },
++	{ 60, 70 },
++	{ 30, 55 },
++};
++static int ffh_ntiers = 4;
++
++static bool ffh_enabled = true;
++static unsigned int ffh_sustain_ms = 400;
++
++static LIST_HEAD(ffh_policies);
++static DEFINE_MUTEX(ffh_lock);
++
++static spinlock_t ffh_stat_lock;
++static u64 ffh_frames;
++static ktime_t ffh_window_start;
++
++static unsigned long ffh_idle_windows;
++static int ffh_cur_tier = -1;
++static int ffh_pending_tier = -1;
++static unsigned int ffh_pending_cnt;
++static unsigned int ffh_last_fps;
++static u64 ffh_switch_cnt;
++static u64 ffh_reassert_cnt;
++
++static struct kobject *ffh_kobj;
++static void ffh_work_fn(struct work_struct *work);
++static DECLARE_DELAYED_WORK(ffh_work, ffh_work_fn);
++
++/* ---------------- 档位计算与应用 ---------------- */
++
++static int ffh_tier_for_fps(unsigned int fps)
++{
++	int i;
++
++	for (i = 0; i < ffh_ntiers; i++)
++		if (fps >= ffh_tiers[i].min_fps)
++			return i;
++
++	return ffh_ntiers - 1;
++}
++
++static void ffh_apply_tier_locked(int tier)
++{
++	struct ffh_cpu_policy *p;
++	u32 pct;
++	s32 val;
++
++	if (tier < 0 || tier >= ffh_ntiers)
++		tier = 0;
++
++	pct = ffh_tiers[tier].pct;
++	if (pct > 100)
++		pct = 100;
++
++	list_for_each_entry(p, &ffh_policies, node) {
++		if (!p->attached)
++			continue;
++
++		if (pct >= 100)
++			val = FREQ_QOS_MAX_DEFAULT_VALUE;
++		else
++			val = (s32)div_u64((u64)p->max_khz * pct, 100);
++
++		if (p->qos_value == val)
++			continue;
++
++		if (freq_qos_update_request(&p->qos_max, val))
++			continue;
++
++		p->qos_value = val;
++		p->capped_khz = (val == FREQ_QOS_MAX_DEFAULT_VALUE) ?
++				p->max_khz : (u32)val;
++	}
++
++	if (ffh_cur_tier != tier)
++		ffh_switch_cnt++;
++
++	ffh_cur_tier = tier;
++}
++
++/* 外部（PowerHAL 直接写 scaling_max_freq 之类）抬高上限时重刷一次 */
++static void ffh_reassert_locked(void)
++{
++	struct ffh_cpu_policy *p;
++
++	list_for_each_entry(p, &ffh_policies, node) {
++		if (!p->attached || p->qos_value == FREQ_QOS_MAX_DEFAULT_VALUE)
++			continue;
++		if (!p->policy)
++			continue;
++		if (READ_ONCE(p->policy->max) <= (unsigned int)p->qos_value)
++			continue;
++
++		if (freq_qos_update_request(&p->qos_max,
++					    FREQ_QOS_MAX_DEFAULT_VALUE))
++			continue;
++		if (freq_qos_update_request(&p->qos_max, p->qos_value))
++			continue;
++
++		ffh_reassert_cnt++;
++	}
++}
++
++/* 每个窗口重扫一遍，覆盖 cpufreq 驱动晚于本驱动就绪的情况 */
++static void ffh_scan_policies_locked(void)
++{
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		struct cpufreq_policy *policy;
++		struct ffh_cpu_policy *p, *tmp;
++		bool found = false;
++
++		policy = cpufreq_cpu_get(cpu);
++		if (!policy)
++			continue;
++
++		list_for_each_entry(tmp, &ffh_policies, node) {
++			if (tmp->policy == policy) {
++				found = true;
++				break;
++			}
++		}
++		if (found) {
++			cpufreq_cpu_put(policy);
++			continue;
++		}
++
++		p = kzalloc(sizeof(*p), GFP_KERNEL);
++		if (!p) {
++			cpufreq_cpu_put(policy);
++			continue;
++		}
++
++		/* 故意保留 cpufreq_cpu_get() 的引用，保证 policy 指针长期有效 */
++		p->policy = policy;
++		p->max_khz = policy->cpuinfo.max_freq;
++		p->capped_khz = p->max_khz;
++		p->qos_value = FREQ_QOS_MAX_DEFAULT_VALUE;
++
++		if (freq_qos_add_request(&policy->constraints, &p->qos_max,
++					 FREQ_QOS_MAX,
++					 FREQ_QOS_MAX_DEFAULT_VALUE)) {
++			pr_warn("policy%u: freq_qos_add_request failed\n",
++				policy->cpu);
++			cpufreq_cpu_put(policy);
++			kfree(p);
++			continue;
++		}
++
++		p->attached = true;
++		list_add_tail(&p->node, &ffh_policies);
++		pr_info("policy%u attached: max %u kHz\n",
++			policy->cpu, p->max_khz);
++	}
++}
++
++static void ffh_eval_locked(unsigned int fps)
++{
++	int tier = ffh_tier_for_fps(fps);
++
++	ffh_last_fps = fps;
++
++	if (tier == ffh_pending_tier) {
++		unsigned int need = DIV_ROUND_UP(ffh_sustain_ms, FFH_WINDOW_MS);
++
++		if (need < 1)
++			need = 1;
++		if (++ffh_pending_cnt >= need)
++			ffh_apply_tier_locked(tier);
++	} else {
++		ffh_pending_tier = tier;
++		ffh_pending_cnt = 1;
++		if (DIV_ROUND_UP(ffh_sustain_ms, FFH_WINDOW_MS) <= 1)
++			ffh_apply_tier_locked(tier);
++	}
++}
++
++static void ffh_work_fn(struct work_struct *work)
++{
++	u64 frames;
++	unsigned int fps = 0;
++	ktime_t now;
++
++	spin_lock_irq(&ffh_stat_lock);
++	frames = ffh_frames;
++	ffh_frames = 0;
++	now = ktime_get();
++	spin_unlock_irq(&ffh_stat_lock);
++
++	mutex_lock(&ffh_lock);
++
++	if (READ_ONCE(ffh_enabled)) {
++		ffh_scan_policies_locked();
++
++		if (frames) {
++			u64 dur_us = ktime_us_delta(now, ffh_window_start);
++
++			fps = dur_us ? (unsigned int)div_u64(frames * USEC_PER_SEC,
++							     dur_us) : 0;
++			ffh_idle_windows = 0;
++			ffh_eval_locked(fps);
++			ffh_reassert_locked();
++		} else {
++			if (++ffh_idle_windows >= FFH_IDLE_WINDOWS) {
++				ffh_last_fps = 0;
++				ffh_pending_tier = -1;
++				ffh_pending_cnt = 0;
++				ffh_apply_tier_locked(0);
++			}
++		}
++	}
++
++	ffh_window_start = now;
++	mutex_unlock(&ffh_lock);
++
++	if (READ_ONCE(ffh_enabled))
++		schedule_delayed_work(&ffh_work, msecs_to_jiffies(FFH_WINDOW_MS));
++}
++
++/* 直接按给定 fps 生效（用户态注入 / 显示侧已有 fps 数值时使用） */
++static void ffh_apply_fps_now(unsigned int fps)
++{
++	mutex_lock(&ffh_lock);
++	ffh_scan_policies_locked();
++	ffh_idle_windows = 0;
++	ffh_pending_tier = -1;
++	ffh_pending_cnt = 0;
++	ffh_last_fps = fps;
++	/* 0fps 视为静止/息屏，直接解除限制 */
++	ffh_apply_tier_locked(fps ? ffh_tier_for_fps(fps) : 0);
++	ffh_reassert_locked();
++	mutex_unlock(&ffh_lock);
++}
++
++/* ---------------- 对外 API ---------------- */
++
++void frame_freq_hint_report_frame(void)
++{
++	unsigned long flags;
++
++	if (!READ_ONCE(ffh_enabled))
++		return;
++
++	spin_lock_irqsave(&ffh_stat_lock, flags);
++	ffh_frames++;
++	spin_unlock_irqrestore(&ffh_stat_lock, flags);
++}
++EXPORT_SYMBOL_GPL(frame_freq_hint_report_frame);
++
++void frame_freq_hint_report_fps(unsigned int fps)
++{
++	if (!READ_ONCE(ffh_enabled))
++		return;
++
++	ffh_apply_fps_now(fps);
++}
++EXPORT_SYMBOL_GPL(frame_freq_hint_report_fps);
++
++/* ---------------- sysfs ---------------- */
++
++static ssize_t enabled_show(struct kobject *kobj, struct kobj_attribute *attr,
++			    char *buf)
++{
++	return sysfs_emit(buf, "%d\n", READ_ONCE(ffh_enabled));
++}
++
++static ssize_t enabled_store(struct kobject *kobj, struct kobj_attribute *attr,
++			     const char *buf, size_t count)
++{
++	bool val;
++	int ret;
++
++	ret = kstrtobool(buf, &val);
++	if (ret)
++		return ret;
++
++	if (val == READ_ONCE(ffh_enabled))
++		return count;
++
++	if (val) {
++		WRITE_ONCE(ffh_enabled, true);
++		ffh_window_start = ktime_get();
++		schedule_delayed_work(&ffh_work, 0);
++	} else {
++		WRITE_ONCE(ffh_enabled, false);
++		cancel_delayed_work_sync(&ffh_work);
++		mutex_lock(&ffh_lock);
++		ffh_apply_tier_locked(0);
++		mutex_unlock(&ffh_lock);
++	}
++
++	return count;
++}
++
++static ssize_t caps_show(struct kobject *kobj, struct kobj_attribute *attr,
++			 char *buf)
++{
++	int i, n = 0;
++
++	mutex_lock(&ffh_lock);
++	for (i = 0; i < ffh_ntiers; i++)
++		n += scnprintf(buf + n, PAGE_SIZE - n, "%s%u:%u",
++			       i ? "," : "",
++			       ffh_tiers[i].min_fps, ffh_tiers[i].pct);
++	n += scnprintf(buf + n, PAGE_SIZE - n, "\n");
++	mutex_unlock(&ffh_lock);
++
++	return n;
++}
++
++static int ffh_parse_caps(const char *buf, struct ffh_tier *out, int max)
++{
++	const char *p = buf;
++	int n = 0;
++
++	while (*p && n < max) {
++		unsigned int fps, pct;
++		char *end;
++
++		fps = simple_strtoul(p, &end, 10);
++		if (end == p || *end != ':')
++			return -EINVAL;
++		p = end + 1;
++
++		pct = simple_strtoul(p, &end, 10);
++		if (end == p)
++			return -EINVAL;
++		if (pct == 0 || pct > 100)
++			return -EINVAL;
++		p = end;
++
++		out[n].min_fps = fps;
++		out[n].pct = pct;
++		n++;
++
++		while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ||
++		       *p == ',')
++			p++;
++	}
++
++	if (n == 0)
++		return -EINVAL;
++
++	return n;
++}
++
++static ssize_t caps_store(struct kobject *kobj, struct kobj_attribute *attr,
++			  const char *buf, size_t count)
++{
++	struct ffh_tier tmp[FFH_MAX_TIERS];
++	int i, j, n;
++
++	n = ffh_parse_caps(buf, tmp, FFH_MAX_TIERS);
++	if (n < 0)
++		return n;
++
++	/* 按 min_fps 降序，保证 tier_for_fps 从高到低命中 */
++	for (i = 0; i < n - 1; i++)
++		for (j = 0; j < n - 1 - i; j++)
++			if (tmp[j].min_fps < tmp[j + 1].min_fps) {
++				struct ffh_tier t = tmp[j];
++
++				tmp[j] = tmp[j + 1];
++				tmp[j + 1] = t;
++			}
++
++	mutex_lock(&ffh_lock);
++	memcpy(ffh_tiers, tmp, sizeof(tmp[0]) * n);
++	ffh_ntiers = n;
++	ffh_pending_tier = -1;
++	ffh_pending_cnt = 0;
++	ffh_apply_tier_locked(ffh_cur_tier >= 0 ? ffh_cur_tier : 0);
++	mutex_unlock(&ffh_lock);
++
++	return count;
++}
++
++static ssize_t sustain_ms_show(struct kobject *kobj, struct kobj_attribute *attr,
++			       char *buf)
++{
++	return sysfs_emit(buf, "%u\n", ffh_sustain_ms);
++}
++
++static ssize_t sustain_ms_store(struct kobject *kobj, struct kobj_attribute *attr,
++				const char *buf, size_t count)
++{
++	unsigned int val;
++	int ret;
++
++	ret = kstrtouint(buf, 0, &val);
++	if (ret)
++		return ret;
++
++	ffh_sustain_ms = val;
++
++	return count;
++}
++
++static ssize_t fps_show(struct kobject *kobj, struct kobj_attribute *attr,
++			char *buf)
++{
++	return sysfs_emit(buf, "%u\n", ffh_last_fps);
++}
++
++static ssize_t tier_show(struct kobject *kobj, struct kobj_attribute *attr,
++			 char *buf)
++{
++	int tier;
++
++	mutex_lock(&ffh_lock);
++	tier = ffh_cur_tier;
++	mutex_unlock(&ffh_lock);
++
++	return sysfs_emit(buf, "%d\n", tier);
++}
++
++static ssize_t frame_store(struct kobject *kobj, struct kobj_attribute *attr,
++			   const char *buf, size_t count)
++{
++	u64 ts;
++	int ret;
++
++	ret = kstrtou64(buf, 0, &ts);
++	if (ret)
++		return ret;
++
++	frame_freq_hint_report_frame();
++
++	return count;
++}
++
++static ssize_t fps_in_store(struct kobject *kobj, struct kobj_attribute *attr,
++			    const char *buf, size_t count)
++{
++	unsigned int fps;
++	int ret;
++
++	ret = kstrtouint(buf, 0, &fps);
++	if (ret)
++		return ret;
++
++	frame_freq_hint_report_fps(fps);
++
++	return count;
++}
++
++static ssize_t status_show(struct kobject *kobj, struct kobj_attribute *attr,
++			   char *buf)
++{
++	struct ffh_cpu_policy *p;
++	int n = 0;
++
++	mutex_lock(&ffh_lock);
++	n += scnprintf(buf + n, PAGE_SIZE - n,
++		       "enabled=%d tier=%d fps=%u switches=%llu reassert=%llu\n",
++		       READ_ONCE(ffh_enabled), ffh_cur_tier, ffh_last_fps,
++		       ffh_switch_cnt, ffh_reassert_cnt);
++	list_for_each_entry(p, &ffh_policies, node)
++		n += scnprintf(buf + n, PAGE_SIZE - n,
++			       "cpu%u: max=%u kHz cap=%u kHz\n",
++			       p->policy ? p->policy->cpu : 0,
++			       p->max_khz, p->capped_khz);
++	mutex_unlock(&ffh_lock);
++
++	return n;
++}
++
++static struct kobj_attribute attr_enabled =
++	__ATTR(enabled, 0644, enabled_show, enabled_store);
++static struct kobj_attribute attr_caps =
++	__ATTR(caps, 0644, caps_show, caps_store);
++static struct kobj_attribute attr_sustain =
++	__ATTR(sustain_ms, 0644, sustain_ms_show, sustain_ms_store);
++static struct kobj_attribute attr_fps =
++	__ATTR(fps, 0444, fps_show, NULL);
++static struct kobj_attribute attr_tier =
++	__ATTR(tier, 0444, tier_show, NULL);
++static struct kobj_attribute attr_frame =
++	__ATTR(frame, 0200, NULL, frame_store);
++static struct kobj_attribute attr_fps_in =
++	__ATTR(fps_in, 0200, NULL, fps_in_store);
++static struct kobj_attribute attr_status =
++	__ATTR(status, 0444, status_show, NULL);
++
++static struct attribute *ffh_attrs[] = {
++	&attr_enabled.attr,
++	&attr_caps.attr,
++	&attr_sustain.attr,
++	&attr_fps.attr,
++	&attr_tier.attr,
++	&attr_frame.attr,
++	&attr_fps_in.attr,
++	&attr_status.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(ffh);
++
++/* ---------------- init / exit ---------------- */
++
++static int __init frame_freq_hint_init(void)
++{
++	int ret;
++
++	spin_lock_init(&ffh_stat_lock);
++	ffh_window_start = ktime_get();
++
++	ffh_kobj = kobject_create_and_add("frame_freq_hint", kernel_kobj);
++	if (!ffh_kobj)
++		return -ENOMEM;
++
++	ret = sysfs_create_groups(ffh_kobj, ffh_groups);
++	if (ret) {
++		kobject_put(ffh_kobj);
++		return ret;
++	}
++
++	mutex_lock(&ffh_lock);
++	ffh_scan_policies_locked();
++	mutex_unlock(&ffh_lock);
++
++	if (READ_ONCE(ffh_enabled))
++		schedule_delayed_work(&ffh_work,
++				      msecs_to_jiffies(FFH_WINDOW_MS));
++
++	pr_info("loaded: %d tiers, %ums window, sustain %ums\n",
++		ffh_ntiers, FFH_WINDOW_MS, ffh_sustain_ms);
++
++	return 0;
++}
++
++static void __exit frame_freq_hint_exit(void)
++{
++	WRITE_ONCE(ffh_enabled, false);
++	cancel_delayed_work_sync(&ffh_work);
++
++	sysfs_remove_groups(ffh_kobj, ffh_groups);
++	kobject_put(ffh_kobj);
++
++	mutex_lock(&ffh_lock);
++	ffh_apply_tier_locked(0);
++	mutex_unlock(&ffh_lock);
++}
++
++module_init(frame_freq_hint_init);
++module_exit(frame_freq_hint_exit);
++
++MODULE_DESCRIPTION("FPS-aware CPU max frequency hint");
++MODULE_LICENSE("GPL");
+diff --git a/include/linux/frame_freq_hint.h b/include/linux/frame_freq_hint.h
+new file mode 100644
+index 0000000..83cc081
+--- /dev/null
++++ b/include/linux/frame_freq_hint.h
+@@ -0,0 +1,26 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * frame_freq_hint.h - FPS-aware CPU max frequency hint
++ */
++#ifndef _LINUX_FRAME_FREQ_HINT_H
++#define _LINUX_FRAME_FREQ_HINT_H
++
++#include <linux/types.h>
++#include <linux/kconfig.h>
++
++#if IS_ENABLED(CONFIG_FRAME_FREQ_HINT)
++
++/* 每提交/完成一帧调用一次（开销：一次原子自增） */
++void frame_freq_hint_report_frame(void);
++
++/* 已经有 FPS 数值的一方（显示驱动 / 用户态）直接注入，1Hz 调用即可 */
++void frame_freq_hint_report_fps(unsigned int fps);
++
++#else
++
++static inline void frame_freq_hint_report_frame(void) { }
++static inline void frame_freq_hint_report_fps(unsigned int fps) { }
++
++#endif /* CONFIG_FRAME_FREQ_HINT */
++
++#endif /* _LINUX_FRAME_FREQ_HINT_H */
