@@ -553,8 +553,8 @@ jobs:
         run: |
           echo "正在增加小米补丁"
           cd kernel_workspace
-          echo "CONFIG_MZRAM_TRACK_ENTRY_ACTIME=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_ZRAM_ANDROID_IOCTL=y" >> ./common/arch/arm64/configs/gki_defconfig
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/zdy_patch/0001-frame-freq-hint.patch
+          patch -p1 -F 3 < 0001-frame-freq-hint.patch || true
 
       - name: 启用自定义小米特性
         if: inputs.xiaomi_enable
